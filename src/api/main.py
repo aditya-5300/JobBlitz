@@ -1018,6 +1018,18 @@ async def resolve_question_api(req: ResolveQuestionRequest):
     return result
 
 
+@app.delete("/api/naukri/pending-questions/{job_id}")
+async def dismiss_pending_question_api(job_id: str):
+    """Dismiss a paused screening question without applying."""
+    logger.info(f"API Route: DELETE /api/naukri/pending-questions/{job_id}")
+    mgr = PendingQuestionsManager()
+    removed = mgr.remove_pending(job_id)
+    return {
+        "status": "dismissed" if removed else "not_found",
+        "job_id": job_id,
+    }
+
+
 @app.get("/api/cron/status")
 async def get_cron_status_api():
     """Get the live status of the 1-hour autonomous scraper cron job."""
@@ -1025,13 +1037,13 @@ async def get_cron_status_api():
 
 
 @app.post("/api/cron/toggle")
-async def toggle_cron_api(portals: Optional[str] = None):
+async def toggle_cron_api(portals: Optional[str] = None, dry_run: Optional[bool] = None):
     """Start or stop the 1-hour autonomous background scraper cron."""
     if hourly_cron_service.is_running:
         res = hourly_cron_service.stop()
     else:
         portals_list = [p.strip().lower() for p in portals.split(",") if p.strip()] if portals else None
-        res = hourly_cron_service.start(portals=portals_list)
+        res = hourly_cron_service.start(portals=portals_list, dry_run=dry_run)
     return res
 
 

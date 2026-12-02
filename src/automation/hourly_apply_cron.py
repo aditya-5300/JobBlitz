@@ -139,6 +139,8 @@ class HourlyApplyCron:
         self.next_run: Optional[str] = None
         self.total_cycles: int = 0
         self.active_portals: List[str] = list(self.SUPPORTED_PORTALS)
+        # Explicit UI-provided dry_run override; falls back to settings.CRON_DRY_RUN when None
+        self.dry_run: Optional[bool] = None
         self._load_history()
 
     def set_active_portals(self, portals: List[str]) -> None:
@@ -171,7 +173,7 @@ class HourlyApplyCron:
         with open(self.CRON_FILE, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
 
-    def start(self, portals: Optional[List[str]] = None) -> Dict[str, Any]:
+    def start(self, portals: Optional[List[str]] = None, dry_run: Optional[bool] = None) -> Dict[str, Any]:
         """Start the background 1-hour cron loop."""
         profile=ProfileRepository().load()
         if not profile.get("personal",{}).get("full_name") or not profile.get("personal",{}).get("email") or not profile.get("preferences",{}).get("keywords"):
@@ -179,6 +181,8 @@ class HourlyApplyCron:
         self.recipient_email=profile["personal"]["email"]
         if portals:
             self.active_portals = [p.strip().lower() for p in portals if p.strip()]
+        if dry_run is not None:
+            self.dry_run = dry_run
 
         if self.is_running and self._task and not self._task.done():
             return {
@@ -215,7 +219,7 @@ class HourlyApplyCron:
             "recipient_email": self.recipient_email,
             "active_portals": self.active_portals,
             "frequency": f"Every {self.DEFAULT_INTERVAL_SECONDS} seconds",
-            "dry_run": settings.CRON_DRY_RUN,
+            "dry_run": self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN,
         }
 
     async def _cron_loop(self) -> None:
@@ -232,8 +236,9 @@ class HourlyApplyCron:
                 self.next_run = (now + timedelta(seconds=self.DEFAULT_INTERVAL_SECONDS)).isoformat()
                 self.total_cycles += 1
 
-                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals}...")
-                summary = await self.run_single_cycle(dry_run=settings.CRON_DRY_RUN, portals=self.active_portals)
+                effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
+                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
+                summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
                 self._save_history(summary)
 
                 # Send email report

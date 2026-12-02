@@ -683,7 +683,7 @@ class NaukriAutoApplyEngine:
                         title=job_info.get("title", "External Career Role") if job_info else "External Career Role",
                         company=job_info.get("company", "Company Career Portal") if job_info else "Company Career Portal",
                         url=external_url,
-                        location=self.candidate.get("personal",{}).get("current_location", ""),
+                        location=self.profile.get("personal", {}).get("current_location", ""),
                         question=prompt,
                         proof_screenshot=None,
                     )

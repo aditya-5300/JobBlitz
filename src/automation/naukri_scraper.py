@@ -78,18 +78,70 @@ class NaukriJobScraper:
         # Fallback to slug hash
         return str(abs(hash(url)))
 
+    @staticmethod
+    def _build_paginated_url(feed_url: str, page_num: int) -> str:
+        """Append Naukri's page suffix (e.g. '-2') before any query parameters."""
+        if page_num <= 1:
+            return feed_url
+        if "?" in feed_url:
+            base, query = feed_url.split("?", 1)
+            return f"{base.rstrip('/')}-{page_num}?{query}"
+        return f"{feed_url.rstrip('/')}-{page_num}"
+
+    @staticmethod
+    def _is_job_relevant(loc_text: str, exp_text: str, profile: Dict[str, Any]) -> tuple[bool, str]:
+        """Filter out jobs whose minimum experience or onsite location conflicts with the candidate profile."""
+        # 1. Experience check: skip roles requiring >2 years more than candidate's experience
+        exp_cfg = profile.get("experience", {}) or {}
+        raw_years = exp_cfg.get("total_years") or profile.get("personal", {}).get("experience_years")
+        if raw_years is not None:
+            try:
+                cand_years = float(str(raw_years).strip().split()[0])
+                m = re.search(r"(\d+)\s*[-–to]+\s*\d+", exp_text or "") or re.search(r"(\d+)\s*\+?\s*yr", (exp_text or "").lower())
+                if m:
+                    min_req = int(m.group(1))
+                    if min_req > cand_years + 2:
+                        return False, f"Requires {min_req}+ yrs (profile: {cand_years:g} yrs)"
+            except (ValueError, TypeError):
+                pass
+
+        # 2. Location check: skip strictly non-matching cities when target_locations are configured
+        target_locs = [l.strip().lower() for l in (profile.get("preferences", {}) or {}).get("target_locations", []) if l.strip()]
+        if target_locs and loc_text:
+            city_aliases = {
+                "bangalore": ("bangalore", "bengaluru"),
+                "bengaluru": ("bangalore", "bengaluru"),
+                "gurgaon": ("gurgaon", "gurugram"),
+                "gurugram": ("gurgaon", "gurugram"),
+                "mumbai": ("mumbai", "navi mumbai", "thane", "bombay"),
+                "delhi": ("delhi", "new delhi", "ncr", "delhi/ncr"),
+                "ncr": ("delhi", "new delhi", "ncr", "noida", "gurgaon", "gurugram"),
+            }
+            expanded_targets = set(target_locs)
+            for t in target_locs:
+                expanded_targets.update(city_aliases.get(t, (t,)))
+            loc_lower = loc_text.lower()
+            flexible_tokens = ("remote", "work from home", "wfh", "hybrid", "pan india", "anywhere")
+            if not any(tok in loc_lower for tok in flexible_tokens):
+                if not any(t in loc_lower for t in expanded_targets):
+                    return False, f"Location '{loc_text}' outside target locations"
+
+        return True, ""
+
     async def scrape_recent_jobs(
         self,
         search_urls: Optional[List[str]] = None,
         max_age_days: int = 20,
-        max_results: int = 40,
+        max_results: int = 80,
         excluded_companies: Optional[List[str]] = None,
+        max_pages: int = 2,
     ) -> List[Dict[str, Any]]:
-        """Scrape Naukri job cards and filter strictly for age <= max_age_days (20d) and excluded companies."""
+        """Scrape Naukri job cards (with pagination) and filter by age, relevance, and excluded companies."""
         urls_to_scrape = search_urls or naukri_urls()
+        profile = ProfileRepository().load()
         logger.info(
             f"Initiating Naukri scraper across {len(urls_to_scrape)} query feeds "
-            f"(Max Age: {max_age_days}d, Excluded Companies: {len(excluded_companies) if excluded_companies else 0})..."
+            f"(Max Age: {max_age_days}d, Max Pages: {max_pages}, Excluded Companies: {len(excluded_companies) if excluded_companies else 0})..."
         )
 
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
@@ -100,73 +152,86 @@ class NaukriJobScraper:
 
         try:
             for feed_url in urls_to_scrape:
-                logger.info(f"Scraping Naukri query: {feed_url}")
-                try:
-                    await page.goto(feed_url, wait_until="domcontentloaded", timeout=35000)
-                    await asyncio.sleep(3.5)
+                for page_num in range(1, max_pages + 1):
+                    paged_url = self._build_paginated_url(feed_url, page_num)
+                    logger.info(f"Scraping Naukri query (page {page_num}): {paged_url}")
+                    try:
+                        await page.goto(paged_url, wait_until="domcontentloaded", timeout=35000)
+                        await asyncio.sleep(3.5)
 
-                    cards = await page.query_selector_all(
-                        ".srp-jobtuple-wrapper, .cust-job-tuple, .jobTuple, article.jobTuple, article"
-                    )
-                    logger.info(f"Feed [{feed_url}] returned {len(cards)} job card tuples.")
-
-                    for card in cards:
-                        if len(scraped_jobs) >= max_results:
+                        cards = await page.query_selector_all(
+                            ".srp-jobtuple-wrapper, .cust-job-tuple, .jobTuple, article.jobTuple, article"
+                        )
+                        logger.info(f"Feed [{paged_url}] returned {len(cards)} job card tuples.")
+                        if not cards:
                             break
 
-                        title_el = await card.query_selector("a.title, .title")
-                        if not title_el:
-                            continue
+                        for card in cards:
+                            if len(scraped_jobs) >= max_results:
+                                break
 
-                        title = (await title_el.inner_text()).strip()
-                        href = await title_el.get_attribute("href")
-                        if not href:
-                            continue
+                            title_el = await card.query_selector("a.title, .title")
+                            if not title_el:
+                                continue
 
-                        job_id = self.extract_job_id(href)
-                        if job_id in seen_job_ids:
-                            continue
-                        seen_job_ids.add(job_id)
+                            title = (await title_el.inner_text()).strip()
+                            href = await title_el.get_attribute("href")
+                            if not href:
+                                continue
 
-                        comp_el = await card.query_selector("a.comp-name, .comp-name, .companyInfo a")
-                        company = (await comp_el.inner_text()).strip() if comp_el else "Enterprise AI"
+                            job_id = self.extract_job_id(href)
+                            if job_id in seen_job_ids:
+                                continue
+                            seen_job_ids.add(job_id)
 
-                        # Company Exclusion Blacklist Check
-                        if excluded_companies and ProfileRepository.is_company_excluded(company, excluded_companies):
-                            logger.info(f"[EXCLUDED] Skipping job [{title}] @ [{company}]: Company is in exclusion blacklist.")
-                            continue
+                            comp_el = await card.query_selector("a.comp-name, .comp-name, .companyInfo a")
+                            company = (await comp_el.inner_text()).strip() if comp_el else "Enterprise AI"
 
-                        date_el = await card.query_selector(".job-post-day, .date, [class*='date']")
-                        date_text = (await date_el.inner_text()).strip() if date_el else "Today"
+                            # Company Exclusion Blacklist Check
+                            if excluded_companies and ProfileRepository.is_company_excluded(company, excluded_companies):
+                                logger.info(f"[EXCLUDED] Skipping job [{title}] @ [{company}]: Company is in exclusion blacklist.")
+                                continue
 
-                        loc_el = await card.query_selector(".loc-wrap span, .location, .locWdth")
-                        loc_text = (await loc_el.inner_text()).strip() if loc_el else "Pune / Dubai"
+                            date_el = await card.query_selector(".job-post-day, .date, [class*='date']")
+                            date_text = (await date_el.inner_text()).strip() if date_el else "Today"
 
-                        exp_el = await card.query_selector(".exp-wrap span, .experience")
-                        exp_text = (await exp_el.inner_text()).strip() if exp_el else "3+ YOE"
+                            loc_el = await card.query_selector(".loc-wrap span, .location, .locWdth")
+                            loc_text = (await loc_el.inner_text()).strip() if loc_el else "Pune / Dubai"
 
-                        age_days = self.parse_job_age_days(date_text)
+                            exp_el = await card.query_selector(".exp-wrap span, .experience")
+                            exp_text = (await exp_el.inner_text()).strip() if exp_el else "3+ YOE"
 
-                        # Enforce <= 20 days filter requirement
-                        if age_days > max_age_days:
-                            logger.debug(f"Skipping job [{title}]: age {age_days}d exceeds {max_age_days}d cutoff.")
-                            continue
+                            age_days = self.parse_job_age_days(date_text)
 
-                        scraped_jobs.append({
-                            "job_id": job_id,
-                            "title": title,
-                            "company": company,
-                            "url": href,
-                            "location": loc_text,
-                            "experience": exp_text,
-                            "date_posted_str": date_text,
-                            "age_days": age_days,
-                            "scraped_at": datetime.now().isoformat(),
-                        })
+                            # Enforce <= 20 days filter requirement
+                            if age_days > max_age_days:
+                                logger.debug(f"Skipping job [{title}]: age {age_days}d exceeds {max_age_days}d cutoff.")
+                                continue
 
-                except Exception as e:
-                    logger.warning(f"Error scraping query {feed_url}: {e}")
-                    continue
+                            # Relevance check (experience & target locations)
+                            is_rel, skip_reason = self._is_job_relevant(loc_text, exp_text, profile)
+                            if not is_rel:
+                                logger.info(f"[FILTERED] Skipping [{title}] @ [{company}]: {skip_reason}")
+                                continue
+
+                            scraped_jobs.append({
+                                "job_id": job_id,
+                                "title": title,
+                                "company": company,
+                                "url": href,
+                                "location": loc_text,
+                                "experience": exp_text,
+                                "date_posted_str": date_text,
+                                "age_days": age_days,
+                                "scraped_at": datetime.now().isoformat(),
+                            })
+
+                    except Exception as e:
+                        logger.warning(f"Error scraping query {paged_url}: {e}")
+                        break
+
+                    if len(scraped_jobs) >= max_results:
+                        break
 
                 if len(scraped_jobs) >= max_results:
                     break
