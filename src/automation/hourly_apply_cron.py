@@ -261,7 +261,7 @@ class HourlyApplyCron:
 
     async def _send_email_report(self, cycle_data: Dict[str, Any]) -> bool:
         """Format and dispatch the email summary report to the candidate."""
-        subject = f"🚀 [Job Hunt Report] Hourly Autonomous Apply Digest ({datetime.now().strftime('%d %b %H:%M')})"
+        subject = f"🚀 [JobBlitz Report] Hourly Autonomous Apply Digest ({datetime.now().strftime('%d %b %H:%M')})"
         
         jobs_targeted = cycle_data.get("jobs_targeted", 0)
         jobs_scraped = cycle_data.get("jobs_scraped", 0)
@@ -293,7 +293,7 @@ class HourlyApplyCron:
         <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0f172a; color: #e2e8f0; padding: 20px;">
             <div style="max-width: 650px; margin: 0 auto; background-color: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden;">
                 <div style="background: linear-gradient(135deg, #059669, #0284c7); padding: 20px; color: #ffffff;">
-                    <h2 style="margin: 0; font-size: 20px;">Autonomous Job Hunt Digest</h2>
+                    <h2 style="margin: 0; font-size: 20px;">JobBlitz Autonomous Digest</h2>
                     <p style="margin: 5px 0 0; opacity: 0.9; font-size: 13px;">Hourly Autopilot Run • Pune & Dubai GenAI Targets</p>
                 </div>
                 <div style="padding: 20px;">
@@ -338,8 +338,8 @@ class HourlyApplyCron:
         """
 
         # 1. Dispatch via SMTP if credentials exist in .env
-        smtp_user = settings.GMAIL_USER_EMAIL or self.recipient_email
-        smtp_pass = getattr(settings, "GMAIL_APP_PASSWORD", "") or ""
+        smtp_user = (settings.GMAIL_USER_EMAIL or self.recipient_email or "").strip()
+        smtp_pass = (getattr(settings, "GMAIL_APP_PASSWORD", "") or "").replace(" ", "").strip()
 
         sent_via_smtp = False
         if smtp_user and smtp_pass:
@@ -388,7 +388,7 @@ class HourlyApplyCron:
                     app_desc = "\n".join(executed_lines) if executed_lines else "No new applications executed in this cycle."
 
                     discord_payload = {
-                        "username": "Job Hunt Autopilot",
+                        "username": "JobBlitz Autopilot",
                         "avatar_url": service_url('https_img_icons8_com_color_96_artificial_intelligence_png'),
                         "embeds": [
                             {
@@ -408,8 +408,8 @@ class HourlyApplyCron:
                     hook_data = json.dumps(discord_payload).encode("utf-8")
                 else:
                     generic_payload = {
-                        "text": f"🚀 Autonomous Job Hunt Digest: {jobs_targeted} applications processed, {jobs_scraped} fresh jobs scanned.",
-                        "content": f"🚀 Autonomous Job Hunt Digest: {jobs_targeted} applications processed, {jobs_scraped} fresh jobs scanned.",
+                        "text": f"🚀 JobBlitz Digest: {jobs_targeted} applications processed, {jobs_scraped} fresh jobs scanned.",
+                        "content": f"🚀 JobBlitz Digest: {jobs_targeted} applications processed, {jobs_scraped} fresh jobs scanned.",
                         "subject": subject,
                         "cycle_data": {
                             "jobs_targeted": jobs_targeted,
