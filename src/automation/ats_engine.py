@@ -253,10 +253,27 @@ class AdaptiveExternalApplyEngine:
                 logger.info("Adaptive ATS: No further progression buttons identified. Form filling cycle complete.")
                 break
 
-        # Fallback summary if loop finished without explicit return
+        # If the loop exited without reaching a Submit button, mark as failed so unsubmitted
+        # login walls (e.g., company Sign-In portals) are never falsely recorded as applied.
         if not report["message"]:
-            report["status"] = "applied"
-            report["message"] = f"Adaptive ATS form populated across {report['steps_completed']} step(s)."
+            is_login_wall = False
+            try:
+                has_pw = bool(await self.page.query_selector("input[type='password']:visible"))
+                body_text = ((await self.page.inner_text("body")) or "").lower()[:1500]
+                login_phrases = ("already have an account", "sign in to apply", "log in to apply", "create an account")
+                is_login_wall = has_pw or any(p in body_text for p in login_phrases)
+            except Exception:
+                pass
+
+            report["status"] = "failed"
+            if is_login_wall:
+                report["message"] = "External portal requires login/account sign-in (not submitted)."
+            else:
+                report["message"] = (
+                    f"External ATS application not submitted (no final Submit button reached across "
+                    f"{report['steps_completed']} step(s))."
+                )
+            logger.warning(f"Adaptive ATS: {report['message']}")
 
         return report
 

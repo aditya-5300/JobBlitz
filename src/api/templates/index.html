@@ -956,7 +956,7 @@
                         <!-- Search Box -->
                         <div class="sm:col-span-2 relative">
                             <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-slate-500 text-xs"></i>
-                            <input type="text" id="ledger-search" oninput="applyLedgerFilters()" placeholder="Search company, title, or ID..." class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 font-medium text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500">
+                            <input type="search" id="ledger-search" name="ledger_search_nofill" autocomplete="off" data-lpignore="true" oninput="applyLedgerFilters()" placeholder="Search company, title, or ID..." class="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 font-medium text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500">
                         </div>
 
                         <!-- Portal Source Filter -->
@@ -2896,10 +2896,21 @@
             });
         }
 
+        // Single source of truth for classifying ledger entries so KPI counters and table filters never drift
+        function classifyLedgerJob(j) {
+            const isFailed = (j.status === 'failed' || j.status === 'error');
+            const isQuestionNeeded = (j.status === 'paused_screening_question' || j.status === 'pending_answer' || j.status === 'needs_user_answer');
+            const isSkipped = (j.status === 'skipped' || j.path === 'already_applied');
+            const isApplied = !isFailed && !isQuestionNeeded && !isSkipped;
+            const isLiveApplied = isApplied && !j.dry_run;
+            const isDryRun = isApplied && Boolean(j.dry_run);
+            return { isFailed, isQuestionNeeded, isSkipped, isApplied, isLiveApplied, isDryRun };
+        }
+
         function setQuickFilter(filterKey) {
             activeQuickFilter = filterKey;
             
-            // Sync status dropdown
+            // Sync status dropdown and clear mode override so quick chips always show their matching rows
             const statusSelect = document.getElementById('ledger-filter-status');
             if (statusSelect) {
                 if (filterKey === 'all') statusSelect.value = 'all';
@@ -2909,25 +2920,37 @@
                 else if (filterKey === 'skipped') statusSelect.value = 'skipped';
                 else if (filterKey === 'error') statusSelect.value = 'failed';
             }
+            const modeSelect = document.getElementById('ledger-filter-mode');
+            if (modeSelect) modeSelect.value = 'all';
 
             updateChipStyles(filterKey);
             applyLedgerFilters();
         }
 
-        async function loadAppliedJobsHistory() {
+        async function loadAppliedJobsHistory(silentPoll = false) {
             try {
                 const res = await fetch('/api/naukri/applied-jobs');
                 const data = await res.json();
                 const jobs = data.jobs || [];
+                // Skip DOM re-render on background polls when ledger records have not changed
+                const signature = JSON.stringify(jobs.map(j => [j.job_id, j.status, Boolean(j.dry_run), j.applied_at, j.path]));
+                if (silentPoll && window._lastLedgerSignature === signature) {
+                    return;
+                }
+                window._lastLedgerSignature = signature;
                 window.appliedJobsCache = jobs;
 
-                // 1. Calculate KPI Metric Aggregations
+                // 1. Calculate KPI Metric Aggregations using the exact same classifier as the table filter
+                let liveApplied = 0, dryRun = 0, skipped = 0, errors = 0, pending = 0;
+                for (const j of jobs) {
+                    const cls = classifyLedgerJob(j);
+                    if (cls.isLiveApplied) liveApplied++;
+                    else if (cls.isDryRun) dryRun++;
+                    else if (cls.isSkipped) skipped++;
+                    else if (cls.isFailed) errors++;
+                    else if (cls.isQuestionNeeded) pending++;
+                }
                 const total = jobs.length;
-                const liveApplied = jobs.filter(j => (j.status === 'applied' || j.status === 'applied_successfully' || j.status === 'submitted' || (!j.dry_run && j.status !== 'error' && j.status !== 'failed' && j.status !== 'skipped' && j.status !== 'paused_screening_question')) && !j.dry_run).length;
-                const dryRun = jobs.filter(j => (j.status === 'dry_run_verified' || j.status === 'applied' || j.status === 'applied_successfully' || (j.status !== 'error' && j.status !== 'failed' && j.status !== 'skipped' && j.status !== 'paused_screening_question')) && j.dry_run).length;
-                const skipped = jobs.filter(j => j.status === 'skipped' || j.path === 'already_applied').length;
-                const errors = jobs.filter(j => j.status === 'error' || j.status === 'failed').length;
-                const pending = jobs.filter(j => j.status === 'paused_screening_question' || j.status === 'pending_answer' || j.status === 'needs_user_answer').length;
 
                 // 2. Update Hero Banner KPI Metric Cards
                 if (document.getElementById('hero-stat-total')) document.getElementById('hero-stat-total').innerText = total;
@@ -2968,17 +2991,14 @@
                     if (src !== p) return false;
                 }
 
-                // Standardized job classification
-                const isFailed = (j.status === 'failed' || j.status === 'error');
-                const isQuestionNeeded = (j.status === 'paused_screening_question' || j.status === 'pending_answer' || j.status === 'needs_user_answer');
-                const isSkipped = (j.status === 'skipped' || j.path === 'already_applied');
-                const isApplied = (j.status === 'applied' || j.status === 'applied_successfully' || j.status === 'submitted' || j.status === 'dry_run_verified' || (!isFailed && !isQuestionNeeded && !isSkipped));
+                // Standardized job classification (shared with KPI counters)
+                const { isFailed, isQuestionNeeded, isSkipped, isApplied, isLiveApplied, isDryRun } = classifyLedgerJob(j);
 
                 // Quick KPI chip filter
                 if (activeQuickFilter === 'applied_successfully') {
-                    if (!isApplied || j.dry_run) return false;
+                    if (!isLiveApplied) return false;
                 } else if (activeQuickFilter === 'dry_run_verified') {
-                    if (!isApplied || !j.dry_run) return false;
+                    if (!isDryRun) return false;
                 } else if (activeQuickFilter === 'pending') {
                     if (!isQuestionNeeded) return false;
                 } else if (activeQuickFilter === 'skipped') {
@@ -2990,8 +3010,8 @@
                 // Status dropdown
                 if (statusFilter !== 'all') {
                     if (statusFilter === 'applied' && !isApplied) return false;
-                    if (statusFilter === 'applied_live' && (!isApplied || j.dry_run)) return false;
-                    if (statusFilter === 'applied_dry_run' && (!isApplied || !j.dry_run)) return false;
+                    if (statusFilter === 'applied_live' && !isLiveApplied) return false;
+                    if (statusFilter === 'applied_dry_run' && !isDryRun) return false;
                     if (statusFilter === 'failed' && !isFailed) return false;
                     if (statusFilter === 'needs_user_answer' && !isQuestionNeeded) return false;
                     if (statusFilter === 'skipped' && !isSkipped) return false;
@@ -3456,6 +3476,10 @@
                                     <i class="fa-solid fa-paper-plane"></i>
                                     <span>Save & Re-Apply Now</span>
                                 </button>
+                                <button onclick="dismissPendingQuestion('${q.job_id}')" title="Skip & dismiss this question" class="px-3 py-2 bg-slate-800 hover:bg-rose-600/80 text-slate-300 hover:text-white border border-slate-700 rounded-lg font-semibold text-xs transition flex items-center space-x-1 whitespace-nowrap">
+                                    <i class="fa-solid fa-xmark"></i>
+                                    <span>Skip</span>
+                                </button>
                             </div>
                         </div>
                     `;
@@ -3503,6 +3527,22 @@
             }
         }
 
+        async function dismissPendingQuestion(jobId) {
+            try {
+                const res = await fetch(`/api/naukri/pending-questions/${encodeURIComponent(jobId)}`, {
+                    method: 'DELETE'
+                });
+                const data = await res.json();
+                if (data.status === 'dismissed') {
+                    await loadPendingQuestions();
+                } else {
+                    alert(`Could not dismiss question: ${data.status || 'unknown error'}`);
+                }
+            } catch (err) {
+                alert(`Network error dismissing question: ${err}`);
+            }
+        }
+
         // --- HOURLY AUTONOMOUS CRON AUTOPILOT ---
         async function fetchCronStatus() {
             try {
@@ -3546,8 +3586,10 @@
             try {
                 const selectedPortals = ['naukri', 'cutshort', 'indeed', 'wellfound', 'hirist']
                     .filter(p => document.getElementById(`portal-${p}`)?.checked);
-                const portalsQuery = selectedPortals.length ? `?portals=${encodeURIComponent(selectedPortals.join(','))}` : '';
-                const res = await fetch(`/api/cron/toggle${portalsQuery}`, { method: 'POST' });
+                const params = new URLSearchParams();
+                if (selectedPortals.length) params.set('portals', selectedPortals.join(','));
+                params.set('dry_run', (!_liveModeActive).toString());
+                const res = await fetch(`/api/cron/toggle?${params.toString()}`, { method: 'POST' });
                 const data = await res.json();
                 alert(`Autopilot: ${data.message || data.status}`);
                 await fetchCronStatus();
@@ -3663,6 +3705,17 @@
         }
 
         window.onload = () => {
+            const ledgerSearch = document.getElementById('ledger-search');
+            if (ledgerSearch) {
+                ledgerSearch.value = '';
+                setTimeout(() => {
+                    if (ledgerSearch.value && ledgerSearch.value.includes('@') && !ledgerSearch.dataset.userEdited) {
+                        ledgerSearch.value = '';
+                        applyLedgerFilters();
+                    }
+                }, 300);
+                ledgerSearch.addEventListener('input', () => { ledgerSearch.dataset.userEdited = '1'; });
+            }
             fetchStatus();
             loadCrmLeads();
             resetSimulator();
@@ -3671,6 +3724,13 @@
             loadCandidateProfile();
             loadPendingQuestions();
             fetchCronStatus();
+
+            // Real-time background synchronization for ledger counters, table, pending questions, and cron status
+            setInterval(() => {
+                loadAppliedJobsHistory(true);
+                loadPendingQuestions();
+                fetchCronStatus();
+            }, 5000);
         };
     </script>
 <script>
