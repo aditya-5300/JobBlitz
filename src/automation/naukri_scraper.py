@@ -48,9 +48,19 @@ class NaukriJobScraper:
             return {}
 
     def save_applied_ledger(self, ledger: Dict[str, Dict[str, Any]]) -> None:
-        """Persist applied jobs history to disk."""
-        with open(self.APPLIED_LEDGER_PATH, "w", encoding="utf-8") as f:
-            json.dump(ledger, f, indent=2)
+        """Persist applied jobs history atomically so concurrent runs cannot corrupt JSON."""
+        import os
+        import tempfile
+        self.APPLIED_LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(dir=self.APPLIED_LEDGER_PATH.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(ledger, f, indent=2)
+            os.replace(temp_path, self.APPLIED_LEDGER_PATH)
+        except Exception:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+            raise
 
     @staticmethod
     def parse_job_age_days(date_str: str) -> int:
