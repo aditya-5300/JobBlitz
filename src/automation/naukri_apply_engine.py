@@ -32,6 +32,55 @@ class NaukriAutoApplyEngine:
         self.profile = self.profile_repo.load()
         self.pending_mgr = PendingQuestionsManager()
 
+    @staticmethod
+    async def check_page_authenticated(page: Page) -> Dict[str, Any]:
+        """Distinguish an expired/logged-out Naukri DOM from an authenticated session or browser/network error."""
+        url_lower = (page.url or "").lower()
+        if url_lower.startswith("chrome-error://") or url_lower in ("about:blank", ""):
+            return {
+                "healthy": False,
+                "reason": "network_error",
+                "message": f"Naukri page failed to load (browser error URL: {page.url or 'blank'}).",
+            }
+        if "/nlogin" in url_lower or "naukri.com/login" in url_lower:
+            return {
+                "healthy": False,
+                "reason": "session_expired",
+                "message": "Naukri redirected to login page (session expired). Reconnect via SSO Hub or login_naukri_sso.bat.",
+            }
+        try:
+            has_login_form = bool(await page.query_selector("#usernameField:visible, input[placeholder*='Email ID / Username']:visible"))
+            has_profile_nav = bool(await page.query_selector(".nI-gNb-drawer, a[href*='mnjuser/profile'], img.user-img"))
+            body_snippet = ((await page.evaluate("() => (document.body && document.body.innerText) || ''")) or "").lower()[:600]
+        except Exception as exc:
+            return {
+                "healthy": False,
+                "reason": "network_error",
+                "message": f"Naukri session check failed due to network/browser error: {exc}",
+            }
+        network_error_markers = (
+            "err_name_not_resolved",
+            "err_timed_out",
+            "err_connection_",
+            "this site can’t be reached",
+            "this site can't be reached",
+            "502 bad gateway",
+            "503 service unavailable",
+        )
+        if any(m in body_snippet for m in network_error_markers):
+            return {
+                "healthy": False,
+                "reason": "network_error",
+                "message": "Naukri page returned a browser/network error (not an authentication expiry).",
+            }
+        if has_login_form and not has_profile_nav:
+            return {
+                "healthy": False,
+                "reason": "session_expired",
+                "message": "Naukri session is logged out. Reconnect via SSO Hub or login_naukri_sso.bat.",
+            }
+        return {"healthy": True, "reason": "ok", "message": "Authenticated."}
+
     async def apply_to_job(
         self,
         job_url: str,
@@ -50,6 +99,21 @@ class NaukriAutoApplyEngine:
 
         logger.info(f"Targeting Naukri Job URL: {job_url} (Location: {location}, DryRun: {is_dry_run})")
 
+        from src.automation.naukri_scraper import NaukriJobScraper
+        pre_health = NaukriJobScraper.check_session_health()
+        if not pre_health.get("healthy"):
+            logger.warning(f"[NAUKRI-AUTH] {pre_health.get('message')}")
+            return {
+                "job_url": job_url,
+                "location": location,
+                "dry_run": is_dry_run,
+                "timestamp": timestamp,
+                "path": "auth_required",
+                "status": "failed",
+                "error_type": pre_health.get("reason", "session_expired"),
+                "message": pre_health.get("message"),
+            }
+
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
         context, page = await factory.init_session()
 
@@ -66,6 +130,15 @@ class NaukriAutoApplyEngine:
             logger.info("Navigating to Naukri job listing...")
             await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
             await asyncio.sleep(3)
+
+            dom_health = await self.check_page_authenticated(page)
+            if not dom_health.get("healthy"):
+                logger.warning(f"[NAUKRI-AUTH] {dom_health.get('message')}")
+                result["path"] = "auth_required"
+                result["status"] = "failed"
+                result["error_type"] = dom_health.get("reason", "session_expired")
+                result["message"] = dom_health.get("message")
+                return result
 
             # Extract company name and check candidate's exclusion blacklist
             comp_name = ""
@@ -733,7 +806,7 @@ class NaukriAutoApplyEngine:
                 message = f"Submitted Workday application ({login_email})."
                 await asyncio.sleep(3)
 
-        return {
+        out = {
             "path": "path_3_external_ats",
             "ats_type": ats_type,
             "external_url": external_url,
@@ -743,6 +816,9 @@ class NaukriAutoApplyEngine:
             "proof_screenshot": proof,
             "dry_run": dry_run,
         }
+        if fill_rep.get("uncertain") or fill_rep.get("status") == "uncertain":
+            out["uncertain"] = True
+        return out
 
     async def _handle_external_auth(self, page: Page, email: str, password: str) -> str:
         """Detect and perform external account login or registration."""

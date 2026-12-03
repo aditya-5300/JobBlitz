@@ -19,6 +19,7 @@ from loguru import logger
 from config.settings import settings
 from src.automation.browser_factory import safe_playwright_exec
 from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+from src.core.json_store import update_json_atomic, write_json_atomic
 from src.core.profile_repository import ProfileRepository
 
 CUTSHORT_SEARCH_URL = service_url('https_cutshort_io_api_v1_jobs')
@@ -58,22 +59,26 @@ class CutshortJobScraper:
         return data
 
     def save_ledger(self, ledger: Dict[str, Any]) -> None:
-        self.LEDGER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        current = {}
-        if self.LEDGER_FILE.exists():
-            try:
-                with open(self.LEDGER_FILE, "r", encoding="utf-8") as f:
-                    current = json.load(f)
-            except Exception:
-                current = {}
-        current.update(ledger)
-        with open(self.LEDGER_FILE, "w", encoding="utf-8") as f:
-            json.dump(current, f, indent=2)
+        merged = update_json_atomic(self.LEDGER_FILE, lambda current: {**current, **ledger})
         try:
-            with open(self.BACKUP_LEDGER_FILE, "w", encoding="utf-8") as f:
-                json.dump(ledger, f, indent=2)
+            write_json_atomic(self.BACKUP_LEDGER_FILE, merged)
         except Exception:
             pass
+
+    def record_ledger_entry(self, job_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """Transactionally record a single job entry without overwriting concurrent deletions."""
+        def _mutator(current: Dict[str, Any]) -> Dict[str, Any]:
+            existing = current.get(job_id, {})
+            if existing.get("status") in ("applied", "submitted", "uncertain") or existing.get("uncertain"):
+                if entry.get("status") != "applied":
+                    return current
+            return {**current, job_id: entry}
+        merged = update_json_atomic(self.LEDGER_FILE, _mutator)
+        try:
+            write_json_atomic(self.BACKUP_LEDGER_FILE, merged)
+        except Exception:
+            pass
+        return merged
 
     async def scrape_jobs(self, keywords: List[str] = None, max_jobs: int = 30) -> List[Dict[str, Any]]:
         """Fetch GenAI jobs from Cutshort API."""
@@ -161,7 +166,7 @@ class CutshortJobScraper:
             if jid in ledger:
                 entry = ledger[jid]
                 s = entry.get("status", "")
-                if s in ("applied", "submitted"):
+                if s in ("applied", "submitted", "uncertain") or entry.get("uncertain"):
                     already_applied_count += 1
                     continue
                 if s in ("failed", "error"):
@@ -212,7 +217,7 @@ class CutshortJobScraper:
                     new_retry = prev_retry_count
                     err_msg = None
 
-                ledger[job["job_id"]] = {
+                entry = {
                     **job,
                     "applied_at": datetime.now().isoformat(),
                     "path": result.get("path", "path_3_external_ats"),
@@ -223,13 +228,15 @@ class CutshortJobScraper:
                     "proof_screenshot": result.get("proof_screenshot"),
                     "message": result.get("message"),
                 }
-                self.save_ledger(ledger)
+                if result.get("uncertain") or res_status == "uncertain":
+                    entry["uncertain"] = True
+                ledger = self.record_ledger_entry(job["job_id"], entry)
                 applied_results.append({"job": job, "result": result})
                 if idx < len(apply_queue) - 1:
                     await asyncio.sleep(5)
             except Exception as e:
                 logger.error(f"[Cutshort] Error on {job['title']}: {e}")
-                ledger[job["job_id"]] = {
+                err_entry = {
                     **job,
                     "applied_at": datetime.now().isoformat(),
                     "path": "error",
@@ -240,7 +247,7 @@ class CutshortJobScraper:
                     "proof_screenshot": None,
                     "message": str(e),
                 }
-                self.save_ledger(ledger)
+                ledger = self.record_ledger_entry(job["job_id"], err_entry)
                 applied_results.append({"job": job, "result": {"status": "failed", "message": str(e)}})
 
         return {

@@ -149,19 +149,17 @@ class HourlyApplyCron:
         self.active_portals = valid or ["naukri"]
 
     def _load_history(self) -> None:
+        from src.core.json_store import read_json
         if self.CRON_FILE.exists():
-            try:
-                with open(self.CRON_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    self.last_run = data.get("last_run")
-                    self.total_cycles = data.get("total_cycles", 0)
-                    if "active_portals" in data and isinstance(data["active_portals"], list):
-                        self.active_portals = data["active_portals"]
-            except Exception:
-                pass
+            data = read_json(self.CRON_FILE, default={})
+            if isinstance(data, dict):
+                self.last_run = data.get("last_run")
+                self.total_cycles = data.get("total_cycles", 0)
+                if "active_portals" in data and isinstance(data["active_portals"], list):
+                    self.active_portals = data["active_portals"]
 
     def _save_history(self, cycle_summary: Dict[str, Any]) -> None:
-        self.CRON_FILE.parent.mkdir(parents=True, exist_ok=True)
+        from src.core.json_store import write_json_atomic
         history = {
             "last_run": self.last_run,
             "next_run": self.next_run,
@@ -170,8 +168,7 @@ class HourlyApplyCron:
             "latest_summary": cycle_summary,
             "updated_at": datetime.now().isoformat(),
         }
-        with open(self.CRON_FILE, "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2)
+        write_json_atomic(self.CRON_FILE, history, indent=2)
 
     def start(self, portals: Optional[List[str]] = None, dry_run: Optional[bool] = None) -> Dict[str, Any]:
         """Start the background 1-hour cron loop."""
@@ -237,12 +234,18 @@ class HourlyApplyCron:
                 self.total_cycles += 1
 
                 effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
-                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
-                summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
-                self._save_history(summary)
+                from src.core.locks import try_user_execution
+                with try_user_execution(user_id(), "apply_pipeline") as acquired:
+                    if not acquired:
+                        logger.warning("[CRON] Skipping scheduled cycle: another apply/retry execution is active for this user.")
+                        summary = {"status": "skipped_busy", "message": "Skipped due to active execution."}
+                    else:
+                        logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
+                        summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
+                        self._save_history(summary)
 
-                # Send email report
-                await self._send_email_report(summary)
+                        # Send email report
+                        await self._send_email_report(summary)
 
             except asyncio.CancelledError:
                 logger.info("[CRON] Hourly cron loop cancelled.")

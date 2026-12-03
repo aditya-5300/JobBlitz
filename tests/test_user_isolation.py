@@ -33,7 +33,12 @@ class IsolationTests(unittest.TestCase):
     def test_04_credentials_isolation(self):
         self.assertEqual(self.a.post('/api/settings/apis',json={'groq_api_key':'alpha-private-key'}).status_code,200)
         self.assertEqual(self.b.get('/api/settings/apis').json()['groq_api_key'],'')
-        self.assertEqual(self.a.get('/api/settings/apis').json()['groq_api_key'],'alpha-private-key')
+        resp_a = self.a.get('/api/settings/apis')
+        self.assertEqual(resp_a.status_code, 200)
+        data_a = resp_a.json()
+        self.assertEqual(data_a['groq_api_key'], '••••••••')
+        self.assertTrue(data_a.get('groq_api_key_configured'))
+        self.assertNotIn('alpha-private-key', resp_a.text)
     def test_05_context_and_files(self):
         for client,marker in [(self.a,'alpha'),(self.b,'beta')]:
             uid=identify(client.cookies.get(COOKIE))['id'];t=current_user.set(uid);v=current_settings.set(load_user_settings(uid))

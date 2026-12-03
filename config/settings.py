@@ -143,7 +143,8 @@ settings = ScopedSettings()
 
 def load_user_settings(uid):
     """Build an isolated Settings instance scoped to a specific user's storage directory."""
-    import json
+    from src.core.json_store import read_json, write_json_atomic
+    from src.core.secrets import SECRET_SETTING_FIELDS, decrypt_secret, has_encryption_key, is_encrypted, migrate_plaintext_secrets
     from src.core.user_context import STORAGE_ROOT
     base = STORAGE_ROOT / "users" / uid
     # Construct without re-reading global .env defaults over user-isolated directories
@@ -158,10 +159,20 @@ def load_user_settings(uid):
     value.CHROMA_PERSIST_DIR = value.DATA_DIR / "chroma_db"
     config_file = base / "settings.json"
     if config_file.exists():
-        for key, item in json.loads(config_file.read_text(encoding="utf-8")).items():
-            # Only allow non-path settings to be overridden from user config
-            if key in USER_SETTING_FIELDS:
-                setattr(value, key, item)
+        raw_cfg = read_json(config_file, default={})
+        if isinstance(raw_cfg, dict):
+            has_enc = any(isinstance(raw_cfg.get(k), str) and is_encrypted(raw_cfg.get(k)) for k in SECRET_SETTING_FIELDS)
+            if has_enc and not has_encryption_key():
+                raise RuntimeError("Encrypted credentials exist in settings.json, but encryption key is missing.")
+            migrated_cfg, changed = migrate_plaintext_secrets(raw_cfg)
+            if changed:
+                write_json_atomic(config_file, migrated_cfg)
+            for key, item in migrated_cfg.items():
+                # Only allow non-path settings to be overridden from user config
+                if key in USER_SETTING_FIELDS:
+                    if key in SECRET_SETTING_FIELDS and isinstance(item, str):
+                        item = decrypt_secret(item)
+                    setattr(value, key, item)
     if (value.DATA_DIR / "google_service_account.json").is_file(): value.GOOGLE_APPLICATION_CREDENTIALS=str(value.DATA_DIR / "google_service_account.json")
     if (value.DATA_DIR / "gmail_client.json").is_file(): value.GMAIL_CLIENT_SECRET_FILE=str(value.DATA_DIR / "gmail_client.json")
     value.ensure_directories()

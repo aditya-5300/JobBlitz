@@ -22,21 +22,17 @@ class PendingQuestionsManager:
 
     def _ensure_file(self) -> None:
         if not self.FILE_PATH.exists():
-            self.FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.FILE_PATH, "w", encoding="utf-8") as f:
-                json.dump({}, f, indent=2)
+            from src.core.json_store import write_json_atomic
+            write_json_atomic(self.FILE_PATH, {}, indent=2)
 
     def load_pending(self) -> Dict[str, Dict[str, Any]]:
-        try:
-            with open(self.FILE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.warning(f"Error loading {self.FILE_PATH}: {e}")
-            return {}
+        from src.core.json_store import read_json
+        data = read_json(self.FILE_PATH, default={})
+        return data if isinstance(data, dict) else {}
 
     def save_pending(self, data: Dict[str, Dict[str, Any]]) -> None:
-        with open(self.FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        from src.core.json_store import write_json_atomic
+        write_json_atomic(self.FILE_PATH, data, indent=2)
 
     def add_pending_question(
         self,
@@ -50,7 +46,7 @@ class PendingQuestionsManager:
         proof_screenshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Record an unanswered screening question requiring candidate input."""
-        pending = self.load_pending()
+        from src.core.json_store import update_json_atomic
         entry = {
             "job_id": job_id,
             "title": title,
@@ -64,8 +60,7 @@ class PendingQuestionsManager:
             "status": "pending_candidate_answer",
             "detected_at": datetime.now().isoformat(),
         }
-        pending[job_id] = entry
-        self.save_pending(pending)
+        update_json_atomic(self.FILE_PATH, lambda d: {**d, job_id: entry}, default={})
         logger.info(
             f"Logged unanswered screening question for [{title} @ {company}]: '{question}' (Choices: {choices})"
         )
@@ -73,12 +68,14 @@ class PendingQuestionsManager:
 
     def remove_pending(self, job_id: str) -> bool:
         """Remove a question from pending once answered."""
-        pending = self.load_pending()
-        if job_id in pending:
-            del pending[job_id]
-            self.save_pending(pending)
-            logger.info(f"Removed job [{job_id}] from pending questions queue.")
-            return True
+        from src.core.json_store import get_path_lock, read_json, write_json_atomic
+        with get_path_lock(self.FILE_PATH):
+            pending = read_json(self.FILE_PATH, default={})
+            if isinstance(pending, dict) and job_id in pending:
+                del pending[job_id]
+                write_json_atomic(self.FILE_PATH, pending, indent=2)
+                logger.info(f"Removed job [{job_id}] from pending questions queue.")
+                return True
         return False
 
     async def resolve_and_reapply(

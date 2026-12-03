@@ -67,8 +67,27 @@ def run_playwright_in_proactor_loop(coro_fn: Callable[..., Coroutine[Any, Any, A
 
 
 async def safe_playwright_exec(coro_fn: Callable[..., Coroutine[Any, Any, Any]], *args, **kwargs) -> Any:
-    """Safely execute Playwright asynchronous operations from any event loop (including Uvicorn/ASGI)."""
-    return await asyncio.to_thread(run_playwright_in_proactor_loop, coro_fn, *args, **kwargs)
+    """Safely execute Playwright asynchronous operations from any event loop (including Uvicorn/ASGI).
+
+    If the awaiting asyncio task is cancelled while the worker thread is still running,
+    wait for the worker thread to finish before propagating CancelledError so per-user
+    execution locks are never released prematurely.
+    """
+    fut = asyncio.ensure_future(asyncio.to_thread(run_playwright_in_proactor_loop, coro_fn, *args, **kwargs))
+    cancelled = None
+    while True:
+        try:
+            result = await asyncio.shield(fut)
+            if cancelled is not None:
+                raise cancelled
+            return result
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+            if fut.done():
+                raise cancelled
+            # Keep waiting for the worker thread to finish before releasing caller's lock.
+            await asyncio.sleep(0.05)
 
 
 class BrowserFactory:

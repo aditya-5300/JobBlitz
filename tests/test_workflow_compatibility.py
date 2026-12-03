@@ -195,7 +195,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
     try:
      for dry_run in [True,False]:
       page=await browser.new_page()
-      await page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body='<html><title>Offline ATS fixture</title><form onsubmit="event.preventDefault();window.submitted=true"><input name="fullName"><input name="email" type="email"><input name="notice"><input name="salary"><input type="file" name="resume"><button type="submit">Submit Application</button></form><div id="result"></div></html>'))
+      await page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body='<html><title>Offline ATS fixture</title><form onsubmit="event.preventDefault();window.submitted=true;document.getElementById(\'result\').innerText=\'Thank you for applying\'"><input name="fullName"><input name="email" type="email"><input name="notice"><input name="salary"><input type="file" name="resume"><button type="submit">Submit Application</button></form><div id="result"></div></html>'))
       await page.goto('https://fixture.example.test/application')
       repo=ProfileRepository();profile=repo.load();resume=settings.GENERATED_RESUMES_DIR/'fixture.pdf';resume.write_bytes(b'%PDF-1.4 fixture')
       engine=AdaptiveExternalApplyEngine(page,profile)
@@ -219,7 +219,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
     self.assertEqual(apply.await_count,1);self.assertTrue(apply.await_args.kwargs['job_url'].endswith('/retry'));self.assertEqual(result['jobs_targeted'],1)
  def test_24_legacy_master_runner_is_offline(self):
   from tests.run_all_verifications import SUITES
-  self.assertEqual([module for _,module in SUITES],["tests.test_user_isolation","tests.test_workflow_compatibility"])
+  self.assertEqual([module for _,module in SUITES],["tests.test_user_isolation","tests.test_workflow_compatibility","tests.test_phase1_hardening"])
  def test_25_qa_resolve_reapply_and_remove(self):
   from src.automation.pending_questions_manager import PendingQuestionsManager
   from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
