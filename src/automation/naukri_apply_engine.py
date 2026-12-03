@@ -13,6 +13,7 @@ from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import BrowserFactory
 from src.automation.workday_engine import WorkdayAutoApplyEngine
 from src.automation.ats_engine import CustomATSEngine, AdaptiveExternalApplyEngine
+from src.automation.pending_questions_manager import PendingQuestionsManager
 
 
 class NaukriAutoApplyEngine:
@@ -29,6 +30,7 @@ class NaukriAutoApplyEngine:
         self.dry_run = dry_run
         self.profile_repo = ProfileRepository()
         self.profile = self.profile_repo.load()
+        self.pending_mgr = PendingQuestionsManager()
 
     async def apply_to_job(
         self,
@@ -658,8 +660,22 @@ class NaukriAutoApplyEngine:
             await workday.upload_resume(pdf_path)
             await workday.fill_candidate_info(is_dubai=is_dubai)
             await workday.handle_regional_questionnaire(is_dubai=is_dubai)
-            status = "applied"
-            message = f"Autofilled Workday portal using standard profile credentials ({login_email})."
+            # Detect if Workday is blocked on a Sign-In modal before assuming success
+            has_workday_login = bool(
+                await page.query_selector(
+                    "input[type='password']:visible, [data-automation-id='signInSubmitButton']:visible"
+                )
+            )
+            if has_workday_login:
+                status = "failed"
+                message = "Workday portal requires account Sign In (not submitted)."
+            elif dry_run:
+                status = "applied"
+                message = f"Autofilled Workday portal in dry-run mode ({login_email})."
+            else:
+                # Only mark applied in live mode if a Workday Submit button is actually reached
+                status = "failed"
+                message = "Workday Submit button not reached (not submitted)."
         else:
             logger.info(f"Engaging Adaptive External Apply Engine on: {external_url[:60]}...")
             adaptive_engine = AdaptiveExternalApplyEngine(page, self.profile)
@@ -706,7 +722,7 @@ class NaukriAutoApplyEngine:
                 status = "failed"
 
         # 5. Workday Final Submit handling if Workday
-        if is_workday and not dry_run:
+        if is_workday and not dry_run and status != "failed":
             submit_btn = await page.query_selector(
                 "[data-automation-id='bottom-navigation-submit-button'], button:has-text('Submit Application')"
             )
@@ -714,6 +730,7 @@ class NaukriAutoApplyEngine:
                 await submit_btn.click()
                 logger.info("Successfully submitted Workday application!")
                 status = "applied"
+                message = f"Submitted Workday application ({login_email})."
                 await asyncio.sleep(3)
 
         return {
