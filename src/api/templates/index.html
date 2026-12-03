@@ -621,7 +621,10 @@
                                 <span>Live Applied</span>
                                 <i class="fa-solid fa-paper-plane text-emerald-400 text-xs"></i>
                             </div>
-                            <div id="hero-stat-live" class="text-2xl font-black text-emerald-400 mt-1">0</div>
+                            <div class="flex items-baseline gap-2 mt-1">
+                                <span id="hero-stat-live" class="text-2xl font-black text-emerald-400">0</span>
+                                <span id="hero-stat-live-today" class="text-xs font-semibold text-emerald-300/80">(Today: 0)</span>
+                            </div>
                             <div class="text-[10px] text-slate-500 mt-0.5">Directly submitted</div>
                         </div>
                         <div class="p-3.5 rounded-xl bg-slate-950/80 border border-cyan-500/30">
@@ -2896,6 +2899,37 @@
             });
         }
 
+        // Convert any date or timestamp into a YYYY-MM-DD string in IST (Asia/Kolkata)
+        // so "today" always follows Indian Standard Time regardless of browser timezone.
+        function getIstDateKey(dateInput) {
+            const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+            if (Number.isNaN(d.getTime())) return '';
+            return new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'Asia/Kolkata',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+            }).format(d);
+        }
+
+        // Count how many live applications were successfully submitted today (12:00 AM IST -> now).
+        // Excludes dry-runs, failed/error entries, and duplicates; never modifies saved ledger records.
+        function updateLiveAppliedTodayCounter(jobs = window.appliedJobsCache || []) {
+            const now = new Date();
+            const todayIst = getIstDateKey(now);
+            window._lastRenderedIstDate = todayIst;
+            let todayLive = 0;
+            for (const j of jobs) {
+                if (!classifyLedgerJob(j).isLiveApplied || !j.applied_at) continue;
+                const appliedAt = new Date(j.applied_at);
+                if (!Number.isNaN(appliedAt.getTime()) && appliedAt <= now && getIstDateKey(appliedAt) === todayIst) {
+                    todayLive++;
+                }
+            }
+            const todayEl = document.getElementById('hero-stat-live-today');
+            if (todayEl) todayEl.innerText = `(Today: ${todayLive})`;
+        }
+
         // Single source of truth for classifying ledger entries so KPI counters and table filters never drift
         function classifyLedgerJob(j) {
             const isFailed = (j.status === 'failed' || j.status === 'error');
@@ -2935,6 +2969,10 @@
                 // Skip DOM re-render on background polls when ledger records have not changed
                 const signature = JSON.stringify(jobs.map(j => [j.job_id, j.status, Boolean(j.dry_run), j.applied_at, j.path]));
                 if (silentPoll && window._lastLedgerSignature === signature) {
+                    // Even when ledger data is unchanged, reset the daily counter immediately on IST midnight rollover
+                    if (window._lastRenderedIstDate !== getIstDateKey(new Date())) {
+                        updateLiveAppliedTodayCounter(window.appliedJobsCache || jobs);
+                    }
                     return;
                 }
                 window._lastLedgerSignature = signature;
@@ -2955,6 +2993,7 @@
                 // 2. Update Hero Banner KPI Metric Cards
                 if (document.getElementById('hero-stat-total')) document.getElementById('hero-stat-total').innerText = total;
                 if (document.getElementById('hero-stat-live')) document.getElementById('hero-stat-live').innerText = liveApplied;
+                updateLiveAppliedTodayCounter(jobs);
                 if (document.getElementById('hero-stat-dryrun')) document.getElementById('hero-stat-dryrun').innerText = dryRun;
 
                 // 3. Update Quick Filter Chip Badges
