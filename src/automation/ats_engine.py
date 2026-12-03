@@ -220,11 +220,35 @@ class AdaptiveExternalApplyEngine:
                     logger.info("Adaptive ATS: Safe dry-run verified. Preserving form without final submission.")
                     return report
                 else:
+                    # Block false positives on CAPTCHA-gated forms before clicking Submit
+                    has_captcha = bool(
+                        await self.page.query_selector(
+                            "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
+                            ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
+                        )
+                    )
+                    if has_captcha:
+                        report["status"] = "failed"
+                        report["message"] = "External form requires CAPTCHA verification (not submitted)."
+                        logger.warning(f"Adaptive ATS: {report['message']}")
+                        return report
+
                     logger.info("Adaptive ATS: Live Mode. Submitting external application...")
                     try:
                         await submit_btn.scroll_into_view_if_needed()
                         await submit_btn.click()
                         await asyncio.sleep(3)
+                        # Check if HTML5 required-field validation prevented form submission
+                        has_invalid = False
+                        try:
+                            has_invalid = bool(await self.page.evaluate("() => !!document.querySelector('form :invalid')"))
+                        except Exception:
+                            pass
+                        if has_invalid:
+                            report["status"] = "failed"
+                            report["message"] = "External form blocked by missing required fields (not submitted)."
+                            logger.warning(f"Adaptive ATS: {report['message']}")
+                            return report
                         report["status"] = "applied"
                         report["message"] = f"External application submitted successfully across {step_idx} steps."
                         return report
@@ -587,18 +611,30 @@ class AdaptiveExternalApplyEngine:
     async def _apply_smartrecruiters_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized SmartRecruiters application handler (smartrecruiters.com/*)."""
         logger.info("SmartRecruiters Flow: Engaging optimized form population...")
+        submit_btn = await self.page.query_selector("button[data-qa='apply-submit'], button:has-text('Submit')")
+        if not submit_btn:
+            # SmartRecruiters / Zoho landing pages require clicking "I'm interested" before the form appears
+            entry_btn = await self.page.query_selector(
+                "a:has-text(\"I'm interested\"), button:has-text(\"I'm interested\"), [data-qa='apply-button']"
+            )
+            if entry_btn and await entry_btn.is_visible():
+                await entry_btn.click()
+                await asyncio.sleep(3)
+
         await self._fill_standard_contact_fields(is_dubai=is_dubai)
         await self._upload_file(pdf_path)
         await self._adaptively_answer_visible_questions(is_dubai=is_dubai)
         await self._accept_all_consent_checkboxes()
 
         submit_btn = await self.page.query_selector("button[data-qa='apply-submit'], button:has-text('Submit')")
-        if submit_btn and not dry_run:
-            await submit_btn.click()
-            await asyncio.sleep(3)
-            return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application submitted."}
+        if submit_btn and await submit_btn.is_visible():
+            if not dry_run:
+                await submit_btn.click()
+                await asyncio.sleep(3)
+                return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application submitted."}
+            return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application verified in dry-run."}
 
-        return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application verified."}
+        return {"portal_type": "smartrecruiters", "status": "failed", "message": "SmartRecruiters Submit button not reached (not submitted)."}
 
     async def _apply_ashby_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized Ashby application handler (jobs.ashbyhq.com/*)."""
