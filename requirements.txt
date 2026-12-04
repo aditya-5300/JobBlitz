@@ -1,5 +1,5 @@
 # ==============================================================================
-# Job Hunt Orchestrator - Dependencies
+# JobBlitz Orchestrator - Dependencies
 # ==============================================================================
 
 # Core Framework & APIs

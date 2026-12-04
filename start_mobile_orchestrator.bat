@@ -1,8 +1,8 @@
 @echo off
-title Job Hunt Orchestrator - Mobile Access Launcher
+title JobBlitz Orchestrator - Mobile Access Launcher
 cd /d "%~dp0"
 echo ===================================================
-echo Starting Job Hunt Orchestrator for Mobile Access...
+echo Starting JobBlitz Orchestrator for Mobile Access...
 echo ===================================================
 
 echo Starting FastAPI Backend with Auto-Reload on 0.0.0.0:8000...

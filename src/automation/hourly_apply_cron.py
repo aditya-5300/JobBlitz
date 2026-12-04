@@ -418,7 +418,7 @@ class HourlyApplyCron:
                 req = urllib.request.Request(
                     webhook_url,
                     data=hook_data,
-                    headers={"Content-Type": "application/json", "User-Agent": "JobHuntOrchestrator"}
+                    headers={"Content-Type": "application/json", "User-Agent": "JobBlitzOrchestrator"}
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     logger.info(f"[CRON] Successfully dispatched digest summary to webhook ({webhook_url[:35]}...). HTTP {resp.status}")
