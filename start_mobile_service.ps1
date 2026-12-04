@@ -41,7 +41,7 @@ for ($i = 0; $i -lt 30; $i++) {
 
 $mobileInfo = @"
 ============================================================
-JOB HUNT ORCHESTRATOR - MOBILE ACCESS READY
+JOBBLITZ ORCHESTRATOR - MOBILE ACCESS READY
 ============================================================
 Public HTTPS URL (Access from Mobile anywhere):
 $tunnelUrl

@@ -1,4 +1,4 @@
-# Job Hunt Orchestrator
+# JobBlitz Orchestrator
 
 A local web dashboard with authenticated, isolated user workspaces.
 
