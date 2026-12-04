@@ -22,6 +22,7 @@ from config.settings import settings
 from src.core.logger import logger
 from src.core.llm_router import LLMRouter
 from src.core.env_manager import update_env_file
+from src.core.locks import enforce_single_process, release_process_lock
 from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import safe_playwright_exec, BrowserFactory
 from src.automation.sso_manager import SSOManager
@@ -45,6 +46,12 @@ app = FastAPI(
     description="Command Center Backend for Autonomous Job Search in GenAI across Pune & Dubai",
     version="1.0.0",
 )
+enforce_single_process()
+
+
+@app.on_event("shutdown")
+def _release_process_lock_on_shutdown() -> None:
+    release_process_lock()
 
 # Comprehensive HTTP Request & Response Logging Middleware for All Routes
 @app.middleware("http")
@@ -292,20 +299,27 @@ async def get_system_status():
 # =============================================================================
 @app.get("/api/settings/apis")
 async def get_api_settings():
-    """Get current Enterprise API and LLM configurations."""
+    """Get current Enterprise API and LLM configurations (secrets masked)."""
+    from src.core.secrets import mask_secret
     return {
         "ollama_url": settings.OLLAMA_BASE_URL,
         "ollama_model": settings.OLLAMA_MODEL,
-        "groq_api_key": settings.GROQ_API_KEY or "",
+        "groq_api_key": mask_secret(settings.GROQ_API_KEY),
+        "groq_api_key_configured": bool(settings.GROQ_API_KEY),
         "groq_model": settings.GROQ_MODEL,
-        "gemini_api_key": settings.GEMINI_API_KEY or "",
+        "gemini_api_key": mask_secret(settings.GEMINI_API_KEY),
+        "gemini_api_key_configured": bool(settings.GEMINI_API_KEY),
         "gemini_model": settings.GEMINI_MODEL,
-        "apollo_api_key": settings.APOLLO_API_KEY or "",
-        "hunter_api_key": settings.HUNTER_API_KEY or "",
+        "apollo_api_key": mask_secret(settings.APOLLO_API_KEY),
+        "apollo_api_key_configured": bool(settings.APOLLO_API_KEY),
+        "hunter_api_key": mask_secret(settings.HUNTER_API_KEY),
+        "hunter_api_key_configured": bool(settings.HUNTER_API_KEY),
         "google_sheets_id": settings.GOOGLE_SHEETS_SPREADSHEET_ID or "",
         "gmail_email": settings.GMAIL_USER_EMAIL or "",
-        "gmail_app_password": settings.GMAIL_APP_PASSWORD or "",
-        "webhook_url": settings.FALLBACK_WEBHOOK_URL or "",
+        "gmail_app_password": mask_secret(settings.GMAIL_APP_PASSWORD),
+        "gmail_app_password_configured": bool(settings.GMAIL_APP_PASSWORD),
+        "webhook_url": mask_secret(settings.FALLBACK_WEBHOOK_URL),
+        "webhook_url_configured": bool(settings.FALLBACK_WEBHOOK_URL),
     }
 
 
@@ -341,9 +355,14 @@ async def save_api_settings(req: ApiSettingsRequest):
 # =============================================================================
 @app.get("/api/settings/portals")
 async def get_portal_settings():
-    """Get current Naukri, Bayt, and compensation settings."""
-    naukri_bf = BrowserFactory(platform_name="naukri")
-    bayt_bf = BrowserFactory(platform_name="bayt")
+    """Get current Naukri, Bayt, and compensation settings (passwords masked)."""
+    from src.core.secrets import mask_secret
+    naukri_mgr = SSOManager("naukri")
+    bayt_mgr = SSOManager("bayt")
+    indeed_mgr = SSOManager("indeed")
+    cutshort_mgr = SSOManager("cutshort")
+    wellfound_mgr = SSOManager("wellfound")
+    hirist_mgr = SSOManager("hirist")
 
     profile=ProfileRepository().load()
     comp=profile.get("compensation",{})
@@ -351,11 +370,13 @@ async def get_portal_settings():
     personal_data=profile.get("personal",{})
     return {
         "naukri_username": settings.NAUKRI_USERNAME or "",
-        "naukri_password": settings.NAUKRI_PASSWORD or "",
+        "naukri_password": mask_secret(settings.NAUKRI_PASSWORD),
+        "naukri_password_configured": bool(settings.NAUKRI_PASSWORD),
         "naukri_has_session": naukri_mgr.has_session(),
         "naukri_sso": naukri_mgr.get_sso_info(),
         "bayt_username": settings.BAYT_USERNAME or "",
-        "bayt_password": settings.BAYT_PASSWORD or "",
+        "bayt_password": mask_secret(settings.BAYT_PASSWORD),
+        "bayt_password_configured": bool(settings.BAYT_PASSWORD),
         "bayt_has_session": bayt_mgr.has_session(),
         "bayt_sso": bayt_mgr.get_sso_info(),
         "indeed_has_session": indeed_mgr.has_session(),
@@ -365,7 +386,8 @@ async def get_portal_settings():
         "wellfound_has_session": wellfound_mgr.has_session(),
         "wellfound_sso": wellfound_mgr.get_sso_info(),
         "hirist_username": getattr(settings, "HIRIST_USERNAME", "") or "",
-        "hirist_password": getattr(settings, "HIRIST_PASSWORD", "") or "",
+        "hirist_password": mask_secret(getattr(settings, "HIRIST_PASSWORD", "")),
+        "hirist_password_configured": bool(getattr(settings, "HIRIST_PASSWORD", "")),
         "hirist_has_session": hirist_mgr.has_session(),
         "hirist_sso": hirist_mgr.get_sso_info(),
         "gulf_window_start": settings.GULF_WINDOW_START_HOUR,
@@ -547,22 +569,33 @@ async def _execute_naukri_apply(
 @app.post("/api/naukri/auto-apply")
 async def naukri_auto_apply_api(req: NaukriApplyRequest):
     """Execute 3-Path Naukri Auto-Apply Engine (Easy Apply, In-App Questionnaire, External ATS)."""
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
     logger.info(
         f"API Route: POST /api/naukri/auto-apply | URL: {req.job_url} | Location: {req.location} | "
         f"DryRun: {req.dry_run} | Excluded: {req.excluded_companies}"
     )
-    try:
-        result = await safe_playwright_exec(
-            _execute_naukri_apply,
-            req.job_url,
-            req.location,
-            req.dry_run,
-            req.excluded_companies,
-        )
-        return result
-    except Exception as e:
-        logger.error(f"Naukri auto-apply failed: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        try:
+            result = await safe_playwright_exec(
+                _execute_naukri_apply,
+                req.job_url,
+                req.location,
+                req.dry_run,
+                req.excluded_companies,
+            )
+            return result
+        except Exception as e:
+            logger.error(f"Naukri auto-apply failed: {e}")
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 async def _execute_scrape_and_apply(
@@ -709,25 +742,36 @@ async def _execute_scrape_and_apply(
 @app.post("/api/multi-portal/scrape-and-apply")
 async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
     """Scrape selected job portals for fresh GenAI jobs and auto-apply autonomously."""
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
     active_portals = req.portals or ["naukri"]
     logger.info(
         f"API Route: POST /api/scrape-and-apply | Portals: {active_portals} | Limit: {req.limit} | "
         f"Location: {req.location} | DryRun: {req.dry_run} | ExcludedCompanies: {req.excluded_companies}"
     )
-    try:
-        result = await safe_playwright_exec(
-            _execute_scrape_and_apply,
-            req.limit,
-            req.max_age_days,
-            req.location,
-            req.dry_run,
-            req.excluded_companies,
-            active_portals,
-        )
-        return result
-    except Exception as e:
-        logger.error(f"Autonomous multi-portal scrape and apply failed: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        try:
+            result = await safe_playwright_exec(
+                _execute_scrape_and_apply,
+                req.limit,
+                req.max_age_days,
+                req.location,
+                req.dry_run,
+                req.excluded_companies,
+                active_portals,
+            )
+            return result
+        except Exception as e:
+            logger.error(f"Autonomous multi-portal scrape and apply failed: {e}")
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/api/naukri/applied-jobs")
@@ -751,41 +795,36 @@ class DeleteJobsRequest(BaseModel):
 
 
 def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, List[str], int]:
-    """Remove given job IDs from data/applied_jobs.json and backup ledgers."""
+    """Remove given job IDs atomically from data/applied_jobs.json and backup ledgers."""
+    from src.core.json_store import get_path_lock, read_json, write_json_atomic
     primary_file = settings.DATA_DIR / 'applied_jobs.json'
-    backup_file = settings.DATA_DIR / 'indeed_applied_jobs.json'
 
     deleted_ids = []
-    current_ledger = {}
+    remaining_count = 0
 
-    if primary_file.exists():
-        try:
-            with open(primary_file, "r", encoding="utf-8") as f:
-                current_ledger = json.load(f)
-        except Exception as e:
-            logger.error(f"Error loading ledger for deletion: {e}")
+    with get_path_lock(primary_file):
+        current_ledger = read_json(primary_file, default={})
+        if not isinstance(current_ledger, dict):
             current_ledger = {}
-
-    for jid in job_ids_to_delete:
-        if jid in current_ledger:
-            del current_ledger[jid]
-            deleted_ids.append(jid)
-
-    try:
-        with open(primary_file, "w", encoding="utf-8") as f:
-            json.dump(current_ledger, f, indent=2)
-    except Exception as e:
-        logger.error(f"Error saving updated ledger after deletion: {e}")
+        for jid in job_ids_to_delete:
+            if jid in current_ledger:
+                del current_ledger[jid]
+                deleted_ids.append(jid)
+        write_json_atomic(primary_file, current_ledger, indent=2)
+        remaining_count = len(current_ledger)
 
     for backup_file in settings.DATA_DIR.glob("*_applied_jobs.json"):
         try:
-            backup_data=json.loads(backup_file.read_text(encoding="utf-8"))
-            for jid in job_ids_to_delete:backup_data.pop(jid,None)
-            backup_file.write_text(json.dumps(backup_data,indent=2),encoding="utf-8")
-        except (OSError,ValueError,AttributeError):
+            with get_path_lock(backup_file):
+                backup_data = read_json(backup_file, default={})
+                if isinstance(backup_data, dict):
+                    for jid in job_ids_to_delete:
+                        backup_data.pop(jid, None)
+                    write_json_atomic(backup_file, backup_data, indent=2)
+        except Exception:
             logger.warning(f"Could not clean backup ledger {backup_file.name}")
 
-    return len(deleted_ids), deleted_ids, len(current_ledger)
+    return len(deleted_ids), deleted_ids, remaining_count
 
 
 @app.delete("/api/jobs/applied/{job_id}")
@@ -835,6 +874,8 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
     failed_jobs = []
     for jid, entry in list(ledger.items()):
         status = entry.get("status", "").lower()
+        if entry.get("uncertain") or status == "uncertain":
+            continue
         if status in ["failed", "error"]:
             failed_jobs.append(entry)
 
@@ -898,7 +939,8 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 final_status = "applied"
                 err_msg = None
 
-            ledger[job_id] = {
+            from src.core.json_store import update_json_atomic
+            retry_entry = {
                 **job,
                 "applied_at": datetime.now().isoformat(),
                 "path": res.get("path", job.get("path", "path_3_external_ats")),
@@ -909,7 +951,19 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "proof_screenshot": res.get("proof_screenshot") or job.get("proof_screenshot"),
                 "message": res.get("message") or f"Retried via {portal}.",
             }
-            scraper.save_applied_ledger(ledger)
+            if res.get("uncertain") or res_status == "uncertain":
+                retry_entry["uncertain"] = True
+
+            def _apply_retry_update(cur: Dict[str, Any]) -> Dict[str, Any]:
+                if job_id not in cur:
+                    # Preserve concurrent deletion/clear by user
+                    return cur
+                existing = cur.get(job_id, {})
+                if existing.get("status") in ("applied", "submitted") and final_status != "applied":
+                    return cur
+                return {**cur, job_id: retry_entry}
+
+            update_json_atomic(scraper.APPLIED_LEDGER_PATH, _apply_retry_update)
             retried_results.append({
                 "job_id": job_id,
                 "title": job.get("title"),
@@ -921,7 +975,8 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
             await asyncio.sleep(2)
         except Exception as e:
             logger.error(f"[RETRY-FAILED] Exception retrying {job.get('title')}: {e}")
-            ledger[job_id] = {
+            from src.core.json_store import update_json_atomic
+            err_retry_entry = {
                 **job,
                 "applied_at": datetime.now().isoformat(),
                 "status": "failed",
@@ -930,7 +985,15 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "dry_run": dry_run,
                 "message": f"Retry error: {e}",
             }
-            scraper.save_applied_ledger(ledger)
+
+            def _apply_retry_err(cur: Dict[str, Any]) -> Dict[str, Any]:
+                if job_id not in cur:
+                    return cur
+                if cur.get(job_id, {}).get("status") in ("applied", "submitted"):
+                    return cur
+                return {**cur, job_id: err_retry_entry}
+
+            update_json_atomic(scraper.APPLIED_LEDGER_PATH, _apply_retry_err)
             retried_results.append({
                 "job_id": job_id,
                 "title": job.get("title"),
@@ -952,13 +1015,24 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
 async def retry_failed_applications(req: Optional[RetryFailedRequest] = None):
     """Collect all jobs in applied_jobs.json with status in ['failed', 'error'],
     reset them for retry, and execute application via MultiPortalApplyEngine / NaukriAutoApplyEngine."""
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
     dry_run = req.dry_run if (req and req.dry_run is not None) else False
     logger.info(f"API Route: POST /api/jobs/retry-failed | DryRun: {dry_run}")
-    try:
-        return await safe_playwright_exec(_execute_retry_failed_jobs, dry_run)
-    except Exception as e:
-        logger.error(f"Error in retry_failed_applications: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        try:
+            return await safe_playwright_exec(_execute_retry_failed_jobs, dry_run)
+        except Exception as e:
+            logger.error(f"Error in retry_failed_applications: {e}")
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/api/logs/recent")
@@ -1007,15 +1081,26 @@ async def get_pending_questions_api():
 @app.post("/api/naukri/resolve-question")
 async def resolve_question_api(req: ResolveQuestionRequest):
     """Save candidate's answer to profile repository and immediately re-trigger auto-apply for that job."""
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
     logger.info(f"API Route: POST /api/naukri/resolve-question | Job: {req.job_id} | Answer: '{req.answer}'")
-    mgr = PendingQuestionsManager()
-    result = await mgr.resolve_and_reapply(
-        job_id=req.job_id,
-        question=req.question,
-        answer=req.answer,
-        dry_run=req.dry_run,
-    )
-    return result
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        mgr = PendingQuestionsManager()
+        result = await mgr.resolve_and_reapply(
+            job_id=req.job_id,
+            question=req.question,
+            answer=req.answer,
+            dry_run=req.dry_run,
+        )
+        return result
 
 
 @app.delete("/api/naukri/pending-questions/{job_id}")
@@ -1050,21 +1135,32 @@ async def toggle_cron_api(portals: Optional[str] = None, dry_run: Optional[bool]
 @app.post("/api/cron/run-now")
 async def run_cron_now_api(dry_run: bool = False, portals: str = "naukri"):
     """Trigger an immediate autonomous apply run across portals and send report to email."""
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
     portals_list = [p.strip().lower() for p in portals.split(",") if p.strip()]
     if not portals_list:
         portals_list = ["naukri"]
     logger.info(f"API Route: POST /api/cron/run-now | Executing immediate cycle (dry_run={dry_run}, portals={portals_list})")
-    try:
-        summary = await hourly_cron_service.run_single_cycle(dry_run=dry_run, portals=portals_list)
-        await hourly_cron_service._send_email_report(summary)
-        return {
-            "status": "success",
-            "message": f"Autonomous run completed across {', '.join(portals_list)} and report dispatched to {hourly_cron_service.recipient_email}",
-            "summary": summary,
-        }
-    except Exception as e:
-        logger.error(f"Error in manual cron run: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        try:
+            summary = await hourly_cron_service.run_single_cycle(dry_run=dry_run, portals=portals_list)
+            await hourly_cron_service._send_email_report(summary)
+            return {
+                "status": "success",
+                "message": f"Autonomous run completed across {', '.join(portals_list)} and report dispatched to {hourly_cron_service.recipient_email}",
+                "summary": summary,
+            }
+        except Exception as e:
+            logger.error(f"Error in manual cron run: {e}")
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 # =============================================================================
@@ -1277,12 +1373,23 @@ async def _execute_auto_apply(url: str, location: str, dry_run: bool) -> Dict[st
 @app.post("/api/auto-apply/run")
 async def auto_apply_api(req: AutoApplyRequest):
     """Playwright Auto-Apply execution endpoint (Windows Proactor safe)."""
-    try:
-        result = await safe_playwright_exec(_execute_auto_apply, req.url, req.location, req.dry_run)
-        return result
-    except Exception as e:
-        logger.error(f"Auto apply failed: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    from src.core.locks import try_user_execution
+    from src.core.user_context import user_id
+    with try_user_execution(user_id(), "apply_pipeline") as acquired:
+        if not acquired:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "busy",
+                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
+                },
+            )
+        try:
+            result = await safe_playwright_exec(_execute_auto_apply, req.url, req.location, req.dry_run)
+            return result
+        except Exception as e:
+            logger.error(f"Auto apply failed: {e}")
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 sim_sessions: Dict[str, NegotiationSimulatorEngine] = {}

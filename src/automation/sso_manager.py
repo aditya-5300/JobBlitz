@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
 from config.settings import settings
+from src.core.json_store import write_json_atomic
 from src.core.logger import logger
 from src.automation.browser_factory import CHROME_LAUNCH_ARGS, STEALTH_EVASION_SCRIPT
 
@@ -235,9 +236,7 @@ class SSOManager:
 
     def save_sso_info(self, info: Dict[str, Any]) -> None:
         """Persist SSO profile and metadata to disk."""
-        self.info_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.info_file, "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=2)
+        write_json_atomic(self.info_file, info)
 
     async def bootstrap_sso_session(self, timeout_seconds: int = 300) -> Dict[str, Any]:
         """Launch visible headed browser specifically tailored for SSO authentication.
@@ -576,9 +575,7 @@ class SSOManager:
             else:
                 return {"status": "error", "message": "Invalid JSON format. Expected object with 'cookies' or list of cookies."}
 
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(normalized_state, f, indent=2)
+            write_json_atomic(self.state_file, normalized_state)
 
             info = self.get_sso_info()
             info["authenticated"] = True

@@ -2,6 +2,7 @@
 import copy,json,os,re,tempfile
 from pathlib import Path
 from typing import Any,Dict,List,Optional
+from src.core.json_store import get_path_lock, read_json, write_json_atomic
 from src.core.user_context import UserPath,user_id
 from config.settings import settings
 
@@ -9,14 +10,17 @@ class ProfileRepository:
     FILE_PATH = UserPath("DATA_DIR", "candidate_profile.json")
     DEFAULT_PROFILE = {"personal":{},"credentials":{},"urls":{},"compensation":{},"education":{},"experience":{},"skills":[],"projects":[],"summary":"","qa_bank":{},"excluded_companies":[],"preferences":{},"active_resume_filename":""}
     def __init__(self):
-        if not self.FILE_PATH.exists():
-            from src.core.accounts import db
-            with db() as c: row=c.execute("SELECT name,email FROM users WHERE id=?",(user_id(),)).fetchone()
-            data=copy.deepcopy(self.DEFAULT_PROFILE)
-            if row: data["personal"]={"full_name":row["name"],"email":row["email"]}
-            self.save(data)
+        with get_path_lock(self.FILE_PATH):
+            if not self.FILE_PATH.exists():
+                from src.core.accounts import db
+                with db() as c: row=c.execute("SELECT name,email FROM users WHERE id=?",(user_id(),)).fetchone()
+                data=copy.deepcopy(self.DEFAULT_PROFILE)
+                if row: data["personal"]={"full_name":row["name"],"email":row["email"]}
+                self.save(data)
     def load(self):
-        data=json.loads(self.FILE_PATH.read_text(encoding="utf-8"))
+        data=read_json(self.FILE_PATH, default=copy.deepcopy(self.DEFAULT_PROFILE))
+        if not isinstance(data, dict):
+            data=copy.deepcopy(self.DEFAULT_PROFILE)
         personal=data.setdefault("personal",{})
         if not personal.get("notice_period") and personal.get("notice_period_days") is not None:personal["notice_period"]=str(personal["notice_period_days"])+" days"
         return data
@@ -31,10 +35,7 @@ class ProfileRepository:
             if value and (not isinstance(value,str) or not value.startswith(("https://","http://"))): raise ValueError("Profile URLs must use HTTP or HTTPS")
         active=merged.get("active_resume_filename","")
         if active and (Path(active).name!=active or "/" in active or "\\" in active): raise ValueError("Invalid resume filename")
-        self.FILE_PATH.parent.mkdir(parents=True,exist_ok=True)
-        fd,temp=tempfile.mkstemp(dir=self.FILE_PATH.parent)
-        with os.fdopen(fd,"w",encoding="utf-8") as stream: json.dump(merged,stream,indent=2)
-        os.replace(temp,self.FILE_PATH)
+        write_json_atomic(self.FILE_PATH, merged, indent=2)
     @staticmethod
     def get_persistent_resume_path():
         profile=ProfileRepository().load()

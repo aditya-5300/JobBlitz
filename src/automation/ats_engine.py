@@ -214,50 +214,16 @@ class AdaptiveExternalApplyEngine:
                 except Exception as sc_err:
                     logger.debug(f"Adaptive ATS screenshot capture failed: {sc_err}")
 
-                if dry_run:
-                    report["status"] = "applied"
-                    report["message"] = f"Adaptive form filled across {step_idx} steps. Submit button verified in safe dry-run mode."
-                    logger.info("Adaptive ATS: Safe dry-run verified. Preserving form without final submission.")
-                    return report
+                verify_res = await self._submit_and_verify(submit_btn, "universal_custom", dry_run)
+                report["status"] = verify_res.get("status", "failed")
+                report["message"] = verify_res.get("message", "")
+                if verify_res.get("uncertain"):
+                    report["uncertain"] = True
+                if report["status"] == "failed":
+                    logger.warning(f"Adaptive ATS: {report['message']}")
                 else:
-                    # Block false positives on CAPTCHA-gated forms before clicking Submit
-                    has_captcha = bool(
-                        await self.page.query_selector(
-                            "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
-                            ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
-                        )
-                    )
-                    if has_captcha:
-                        report["status"] = "failed"
-                        report["message"] = "External form requires CAPTCHA verification (not submitted)."
-                        logger.warning(f"Adaptive ATS: {report['message']}")
-                        return report
-
-                    logger.info("Adaptive ATS: Live Mode. Submitting external application...")
-                    try:
-                        await submit_btn.scroll_into_view_if_needed()
-                        await submit_btn.click()
-                        await asyncio.sleep(3)
-                        # Check if HTML5 required-field validation prevented form submission
-                        has_invalid = False
-                        try:
-                            has_invalid = bool(await self.page.evaluate("() => !!document.querySelector('form :invalid')"))
-                        except Exception:
-                            pass
-                        if has_invalid:
-                            report["status"] = "failed"
-                            report["message"] = "External form blocked by missing required fields (not submitted)."
-                            logger.warning(f"Adaptive ATS: {report['message']}")
-                            return report
-                        report["status"] = "applied"
-                        report["message"] = f"External application submitted successfully across {step_idx} steps."
-                        return report
-                    except Exception as e:
-                        logger.error(f"Adaptive ATS: Error clicking submit button: {e}")
-                        report["errors"].append(str(e))
-                        report["status"] = "failed"
-                        report["message"] = f"Failed to click submit button: {e}"
-                        return report
+                    logger.info(f"Adaptive ATS: {report['message']}")
+                return report
 
             # F. Check for Next / Continue / Proceed button for multi-step flows
             next_btn = await self._find_next_button()
@@ -585,12 +551,164 @@ class AdaptiveExternalApplyEngine:
         await self._accept_all_consent_checkboxes()
 
         submit_btn = await self.page.query_selector("button[data-qa='btn-submit'], button:has-text('Submit Application')")
-        if submit_btn and not dry_run:
+        return await self._submit_and_verify(submit_btn, "lever", dry_run)
+
+    async def _submit_and_verify(
+        self,
+        submit_btn: Any,
+        portal_type: str,
+        dry_run: bool,
+    ) -> Dict[str, Any]:
+        """Verify form readiness, guard against login walls/CAPTCHAs, and require submit evidence."""
+        label = portal_type.title()
+        if not submit_btn or not await submit_btn.is_visible():
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} Submit button not reached (not submitted).",
+            }
+
+        has_pw = bool(await self.page.query_selector("input[type='password']:visible"))
+        if has_pw:
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} portal requires login/account sign-in (not submitted).",
+            }
+
+        has_captcha = bool(
+            await self.page.query_selector(
+                "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
+                ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
+            )
+        )
+        if has_captcha:
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} form requires CAPTCHA verification (not submitted).",
+            }
+
+        if dry_run:
+            return {
+                "portal_type": portal_type,
+                "status": "applied",
+                "message": f"{label} application verified in safe dry-run mode.",
+            }
+
+        try:
+            # Capture pre-submit URL and text so preexisting job-description phrases cannot fake confirmation
+            pre_url = (self.page.url or "").lower().split("?")[0]
+            pre_body = ""
+            try:
+                pre_body = (await self.page.inner_text("body") or "").lower()
+            except Exception:
+                try:
+                    pre_body = str(await self.page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+                except Exception:
+                    pre_body = ""
+
+            await submit_btn.scroll_into_view_if_needed()
             await submit_btn.click()
             await asyncio.sleep(3)
-            return {"portal_type": "lever", "status": "applied", "message": "Lever application submitted successfully."}
 
-        return {"portal_type": "lever", "status": "applied", "message": "Lever application verified in safe dry-run mode."}
+            # Post-submit checks for login wall, CAPTCHA, HTML5 invalid fields, and server-side errors
+            if bool(await self.page.query_selector("input[type='password']:visible")):
+                return {
+                    "portal_type": portal_type,
+                    "status": "failed",
+                    "message": f"{label} portal redirected to login/sign-in after submit (not submitted).",
+                }
+            if bool(await self.page.query_selector(
+                "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
+                ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
+            )):
+                return {
+                    "portal_type": portal_type,
+                    "status": "failed",
+                    "message": f"{label} triggered CAPTCHA after submit (not submitted).",
+                }
+
+            has_invalid = False
+            try:
+                has_invalid = bool(await self.page.evaluate("() => !!document.querySelector('form :invalid')"))
+            except Exception:
+                pass
+            if has_invalid:
+                return {
+                    "portal_type": portal_type,
+                    "status": "failed",
+                    "message": f"{label} form blocked by missing required fields (not submitted).",
+                }
+
+            try:
+                err_el = await self.page.query_selector(
+                    ".error:visible, .field-error:visible, .form-error:visible, .alert-danger:visible, [role='alert']:visible"
+                )
+                if err_el:
+                    err_txt = ((await err_el.inner_text()) or "").strip()
+                    if err_txt and any(w in err_txt.lower() for w in ("error", "required", "invalid", "failed", "unable", "fix")):
+                        return {
+                            "portal_type": portal_type,
+                            "status": "failed",
+                            "message": f"{label} form returned validation/server error: {err_txt[:120]}",
+                        }
+            except Exception:
+                pass
+
+            post_url = (self.page.url or "").lower().split("?")[0]
+            body_text = ""
+            try:
+                body_text = (await self.page.inner_text("body") or "").lower()
+            except Exception:
+                try:
+                    body_text = str(await self.page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+                except Exception:
+                    body_text = ""
+
+            # Only count unambiguous confirmation phrases that newly appeared after submit
+            confirmation_phrases = (
+                "thank you for applying",
+                "thanks for applying",
+                "thank you for your application",
+                "your application has been submitted",
+                "application has been submitted",
+                "we have received your application",
+                "your application has been received",
+            )
+            url_tokens = (
+                "/confirmation",
+                "/thank-you",
+                "/thank_you",
+                "/application-received",
+                "/application-submitted",
+            )
+            url_confirmed = post_url != pre_url and any(tok in post_url for tok in url_tokens)
+            text_confirmed = any(
+                phrase in body_text and phrase not in pre_body
+                for phrase in confirmation_phrases
+            )
+
+            if not (url_confirmed or text_confirmed):
+                # Mark uncertain rather than plain failed so automatic retry loops never double-submit
+                return {
+                    "portal_type": portal_type,
+                    "status": "failed",
+                    "uncertain": True,
+                    "message": f"{label} submission unconfirmed (no new post-submit confirmation indicator; marked uncertain to prevent duplicate retry).",
+                }
+
+            return {
+                "portal_type": portal_type,
+                "status": "applied",
+                "message": f"{label} application submitted and confirmed.",
+            }
+        except Exception as exc:
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} submission failed: {exc}",
+            }
 
     async def _apply_greenhouse_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized Greenhouse application handler (boards.greenhouse.io/*)."""
@@ -601,12 +719,7 @@ class AdaptiveExternalApplyEngine:
         await self._accept_all_consent_checkboxes()
 
         submit_btn = await self.page.query_selector("input#submit_app, button#submit_app, button:has-text('Submit Application')")
-        if submit_btn and not dry_run:
-            await submit_btn.click()
-            await asyncio.sleep(3)
-            return {"portal_type": "greenhouse", "status": "applied", "message": "Greenhouse application submitted successfully."}
-
-        return {"portal_type": "greenhouse", "status": "applied", "message": "Greenhouse application verified in safe dry-run mode."}
+        return await self._submit_and_verify(submit_btn, "greenhouse", dry_run)
 
     async def _apply_smartrecruiters_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized SmartRecruiters application handler (smartrecruiters.com/*)."""
@@ -627,14 +740,7 @@ class AdaptiveExternalApplyEngine:
         await self._accept_all_consent_checkboxes()
 
         submit_btn = await self.page.query_selector("button[data-qa='apply-submit'], button:has-text('Submit')")
-        if submit_btn and await submit_btn.is_visible():
-            if not dry_run:
-                await submit_btn.click()
-                await asyncio.sleep(3)
-                return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application submitted."}
-            return {"portal_type": "smartrecruiters", "status": "applied", "message": "SmartRecruiters application verified in dry-run."}
-
-        return {"portal_type": "smartrecruiters", "status": "failed", "message": "SmartRecruiters Submit button not reached (not submitted)."}
+        return await self._submit_and_verify(submit_btn, "smartrecruiters", dry_run)
 
     async def _apply_ashby_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized Ashby application handler (jobs.ashbyhq.com/*)."""
@@ -645,12 +751,7 @@ class AdaptiveExternalApplyEngine:
         await self._accept_all_consent_checkboxes()
 
         submit_btn = await self.page.query_selector("button[type='submit']:has-text('Submit')")
-        if submit_btn and not dry_run:
-            await submit_btn.click()
-            await asyncio.sleep(3)
-            return {"portal_type": "ashby", "status": "applied", "message": "Ashby application submitted."}
-
-        return {"portal_type": "ashby", "status": "applied", "message": "Ashby application verified."}
+        return await self._submit_and_verify(submit_btn, "ashby", dry_run)
 
     # =========================================================================
     # HELPER ACTIONS: FILE UPLOAD, CHECKBOXES, BUTTONS
