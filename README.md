@@ -9,10 +9,10 @@ cd D:\job-hunt-Anya
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m playwright install chromium
-.\.venv\Scripts\python.exe -m uvicorn src.api.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn src.api.main:app --host 127.0.0.1 --port 8001 --workers 1
 ```
 
-Open the local dashboard on port 8000. Create an account with your own name, email and password (at least 12 characters). Use separate accounts for different people; signing out clears the browser login.
+Open the local dashboard on port 8001. Create an account with your own name, email and password (at least 12 characters). Use separate accounts for different people; signing out clears the browser login.
 
 ## Your data
 
