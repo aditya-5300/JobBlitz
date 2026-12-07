@@ -586,7 +586,7 @@
                                 <span>Autonomous Multi-Portal Auto-Apply Engine & Autopilot</span>
                             </h2>
                             <p class="text-xs text-slate-400 mt-0.5">
-                                Continuously aggregates fresh GenAI, LLM, and Agentic roles across Naukri, Cutshort, Indeed India, Wellfound &amp; Hirist.tech (&le; 20 days) and applies adaptively via Path 1, Path 2, or Path 3 (External ATS).
+                                Continuously aggregates fresh roles across configured portals <span id="hero-timeframe-badge">(&le; 30 days)</span> and applies adaptively via Path 1, Path 2, or Path 3 (External ATS).
                             </p>
                         </div>
                         <div class="flex items-center space-x-2 shrink-0">
@@ -2924,6 +2924,8 @@
 
         function syncScrapeTimeframeLabels() {
             const days = parseInt(document.getElementById('scrape-max-age')?.value, 10) || 30;
+            const heroTf = document.getElementById('hero-timeframe-badge');
+            if (heroTf) heroTf.innerHTML = `(&le; ${days} days)`;
             const desc = document.getElementById('scrape-panel-desc');
             if (desc) desc.innerText = `Scrapes Naukri for roles posted within the last ${days} days and applies automatically.`;
             const pill = document.getElementById('scrape-timeframe-pill');
@@ -3045,6 +3047,7 @@
 
                 // 2. Update Hero Banner KPI Metric Cards
                 if (document.getElementById('hero-stat-total')) document.getElementById('hero-stat-total').innerText = total;
+                if (document.getElementById('stat-ledger-count')) document.getElementById('stat-ledger-count').innerText = total;
                 if (document.getElementById('hero-stat-live')) document.getElementById('hero-stat-live').innerText = liveApplied;
                 updateLiveAppliedTodayCounter(jobs);
                 if (document.getElementById('hero-stat-dryrun')) document.getElementById('hero-stat-dryrun').innerText = dryRun;
@@ -3809,10 +3812,16 @@
                     }
                 }
 
-                // Update Hero Metric & Sidebar Pill
+                // Update Hero Metric & Sidebar Pill with actual persisted Autopilot mode & limit
                 if (document.getElementById('hero-stat-autopilot')) {
-                    document.getElementById('hero-stat-autopilot').innerText = data.is_running ? `Active (Cycle #${data.total_cycles})` : "Standby / Stopped";
-                    document.getElementById('hero-stat-autopilot').className = data.is_running ? "text-sm font-bold text-emerald-400 mt-2" : "text-sm font-bold text-slate-400 mt-2";
+                    const modeStr = data.dry_run ? 'Dry-Run' : 'LIVE';
+                    const limStr = data.apply_limit || 100;
+                    document.getElementById('hero-stat-autopilot').innerText = data.is_running
+                        ? `Active · ${modeStr} · Limit ${limStr} (Cycle #${data.total_cycles})`
+                        : "Standby / Stopped";
+                    document.getElementById('hero-stat-autopilot').className = data.is_running
+                        ? (data.dry_run ? "text-sm font-bold text-emerald-400 mt-2" : "text-sm font-bold text-rose-400 mt-2")
+                        : "text-sm font-bold text-slate-400 mt-2";
                 }
                 if (document.getElementById('nav-autopilot-pill')) {
                     document.getElementById('nav-autopilot-pill').innerText = data.is_running ? "Autopilot ON" : "Autopilot OFF";

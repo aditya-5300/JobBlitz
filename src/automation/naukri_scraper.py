@@ -26,6 +26,7 @@ from src.core.db.store import (
     save_discovery_state,
 )
 from src.core.logger import logger
+from src.core.locks import is_shutting_down
 from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import BrowserFactory
 from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
@@ -320,7 +321,13 @@ class NaukriJobScraper:
         try:
             # Round-robin 1 page per active feed per round so early feeds cannot starve later feeds.
             while len(scraped_jobs) < result_cap and any(not fs["exhausted"] for fs in feed_states):
+                if is_shutting_down():
+                    blocked_reason = "shutdown"
+                    break
                 for feed_idx in ordered_indices:
+                    if is_shutting_down():
+                        blocked_reason = "shutdown"
+                        break
                     if len(scraped_jobs) >= result_cap:
                         deferred_discovery = True
                         next_feed_cursor = feed_idx
@@ -523,6 +530,32 @@ class NaukriJobScraper:
         """Complete Autonomous Cycle: Discover up to 1000 jobs across feeds, persist backlog in SQLite,
         rank by freshness + anti-starvation aging, revalidate before apply, and apply up to limit.
         """
+        from src.core.locks import register_active_worker, unregister_active_worker
+
+        register_active_worker()
+        try:
+            return await self._run_autonomous_apply_cycle_impl(
+                max_jobs_to_apply=max_jobs_to_apply,
+                max_age_days=max_age_days,
+                dry_run=dry_run,
+                target_location=target_location,
+                excluded_companies=excluded_companies,
+                source_workflow=source_workflow,
+                **kwargs,
+            )
+        finally:
+            unregister_active_worker()
+
+    async def _run_autonomous_apply_cycle_impl(
+        self,
+        max_jobs_to_apply: int = 100,
+        max_age_days: int = 30,
+        dry_run: bool = True,
+        target_location: str = "",
+        excluded_companies: Optional[List[str]] = None,
+        source_workflow: str = "batch_apply",
+        **kwargs,
+    ) -> Dict[str, Any]:
         uid = get_user_id()
         try:
             user_cfg = load_user_settings(uid)
@@ -538,8 +571,14 @@ class NaukriJobScraper:
         max_queue_backlog = max(1, int(getattr(user_cfg, "MAX_QUEUE_BACKLOG", 1000) or 1000))
 
         # Expire stale queued items and re-promote deferred opportunities before adding new discoveries
+        if is_shutting_down():
+            return {"status": "shutdown", "jobs_scraped": 0, "jobs_targeted": 0, "applications_executed": [], "dry_run": dry_run}
         expired_in_backlog = expire_stale_queued_jobs(uid, max_age_days=max_age_days)
-        requeued_deferred = requeue_deferred_jobs(uid, max_queue_backlog=max_queue_backlog, dry_run=dry_run)
+        requeued_deferred = requeue_deferred_jobs(
+            uid,
+            max_queue_backlog=max_queue_backlog,
+            dry_run=(True if dry_run else None),
+        )
         prev_discovery = load_discovery_state(uid)
         start_feed_index = int(prev_discovery.get("feed_cursor", 0) or 0)
         saved_feed_pages = prev_discovery.get("feed_pages") or {}
@@ -671,8 +710,8 @@ class NaukriJobScraper:
                 return False, "expired", f"Estimated age {est_age:.1f}d exceeds {max_age_days}d limit."
             return True, None, None
 
-        # Sort by effective priority (freshness bucket + anti-starvation aging)
-        def _rank_queued(row: Dict[str, Any]) -> Tuple[int, str]:
+        # Sort by effective priority (freshness bucket + anti-starvation aging); in live mode, prefer already-live items on ties
+        def _rank_queued(row: Dict[str, Any]) -> Tuple[int, int, str]:
             base_prio = int(row.get("priority", 0) or 0)
             created_raw = row.get("created_at")
             aging = 0
@@ -685,13 +724,17 @@ class NaukriJobScraper:
                     aging = min(80, int(hours // 6) * 5)
                 except Exception:
                     pass
-            return (base_prio + aging, str(row.get("created_at") or ""))
+            is_live_item = 0 if bool((row.get("payload") or {}).get("dry_run", True)) else 1
+            return (base_prio + aging, is_live_item, str(row.get("created_at") or ""))
 
         for qrow in sorted((r for r in queued_rows if r.get("portal") == "naukri"), key=_rank_queued, reverse=True):
             payload = dict(qrow.get("payload") or {})
-            # Strict dry-run vs live mode separation: never consume live work in dry-run or vice versa
-            if bool(payload.get("dry_run", True)) != bool(dry_run):
+            row_dry = bool(payload.get("dry_run", True))
+            # Dry-Run must never consume live work; explicitly authorized Live Mode may promote eligible Dry-Run backlog.
+            if dry_run and (not row_dry):
                 continue
+            if not dry_run:
+                payload["dry_run"] = False
             jid = qrow.get("job_id")
             if not jid or jid in seen_candidate_ids:
                 continue

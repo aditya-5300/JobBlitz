@@ -22,7 +22,14 @@ from config.settings import settings
 from src.core.logger import logger
 from src.core.llm_router import LLMRouter
 from src.core.env_manager import update_env_file
-from src.core.locks import enforce_single_process, release_process_lock
+from src.core.locks import (
+    enforce_single_process,
+    get_active_worker_count,
+    mark_shutting_down,
+    release_process_lock,
+    request_deferred_lock_release,
+    wait_for_active_workers,
+)
 from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import safe_playwright_exec, BrowserFactory
 from src.automation.sso_manager import SSOManager
@@ -80,8 +87,31 @@ async def _startup_phase2_recovery() -> None:
 
 
 @app.on_event("shutdown")
-def _release_process_lock_on_shutdown() -> None:
-    release_process_lock()
+async def _release_process_lock_on_shutdown() -> None:
+    """Signal shutdown before teardown, drain active workers cleanly, then release process lock last."""
+    mark_shutting_down()
+    try:
+        from src.automation.hourly_apply_cron import _CRON_INSTANCES
+        for mgr in list(_CRON_INSTANCES.values()):
+            try:
+                if getattr(mgr, "_task", None) and not mgr._task.done():
+                    mgr._task.cancel()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    drained = False
+    try:
+        drained = bool(await asyncio.to_thread(wait_for_active_workers, 8.0))
+    except Exception:
+        drained = False
+    if request_deferred_lock_release():
+        release_process_lock()
+    else:
+        logger.warning(
+            f"[SHUTDOWN] {get_active_worker_count()} active worker(s) still running after drain timeout; "
+            "keeping process lock held until cleanup finishes."
+        )
 
 # Comprehensive HTTP Request & Response Logging Middleware for All Routes
 @app.middleware("http")

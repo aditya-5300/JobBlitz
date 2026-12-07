@@ -247,6 +247,10 @@ class HourlyApplyCron:
 
     def get_status(self) -> Dict[str, Any]:
         """Return current status of the hourly cron job."""
+        try:
+            apply_limit = int(getattr(settings, "APPLY_LIMIT", 100) or 100)
+        except Exception:
+            apply_limit = 100
         return {
             "is_running": self.is_running and bool(self._task and not self._task.done()),
             "last_run": self.last_run,
@@ -256,6 +260,7 @@ class HourlyApplyCron:
             "active_portals": self.active_portals,
             "frequency": f"Every {self.DEFAULT_INTERVAL_SECONDS} seconds",
             "dry_run": self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN,
+            "apply_limit": apply_limit,
         }
 
     @staticmethod

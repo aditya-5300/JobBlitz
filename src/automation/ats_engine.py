@@ -22,11 +22,19 @@ async def strict_post_submit_verify(
     dry_run: bool,
 ) -> Dict[str, Any]:
     """Verify form readiness, guard against login walls/CAPTCHAs/errors, and require current-submit evidence."""
+    from src.automation.submission_state import (
+        ATTEMPT_CONFIRMED,
+        ATTEMPT_PRE_SUBMISSION,
+        ATTEMPT_SUBMITTED_UNCONFIRMED,
+    )
+
     label = portal_type.title()
     if not submit_btn or not await submit_btn.is_visible():
         return {
             "portal_type": portal_type,
             "status": "failed",
+            "attempt_state": ATTEMPT_PRE_SUBMISSION,
+            "clicked_apply": False,
             "message": f"{label} Submit button not reached (not submitted).",
         }
 
@@ -35,6 +43,8 @@ async def strict_post_submit_verify(
         return {
             "portal_type": portal_type,
             "status": "failed",
+            "attempt_state": ATTEMPT_PRE_SUBMISSION,
+            "clicked_apply": False,
             "message": f"{label} portal requires login/account sign-in (not submitted).",
         }
 
@@ -48,6 +58,8 @@ async def strict_post_submit_verify(
         return {
             "portal_type": portal_type,
             "status": "failed",
+            "attempt_state": ATTEMPT_PRE_SUBMISSION,
+            "clicked_apply": False,
             "message": f"{label} form requires CAPTCHA verification (not submitted).",
         }
 
@@ -55,9 +67,12 @@ async def strict_post_submit_verify(
         return {
             "portal_type": portal_type,
             "status": "applied",
+            "attempt_state": ATTEMPT_CONFIRMED,
+            "clicked_apply": False,
             "message": f"{label} application verified in safe dry-run mode.",
         }
 
+    submitted_clicked = False
     try:
         pre_url = (page.url or "").lower().split("?")[0]
         pre_body = ""
@@ -70,6 +85,7 @@ async def strict_post_submit_verify(
                 pre_body = ""
 
         await submit_btn.scroll_into_view_if_needed()
+        submitted_clicked = True
         await submit_btn.click()
         await asyncio.sleep(3)
 
@@ -77,6 +93,8 @@ async def strict_post_submit_verify(
             return {
                 "portal_type": portal_type,
                 "status": "failed",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": True,
                 "message": f"{label} portal redirected to login/sign-in after submit (not submitted).",
             }
         if bool(await page.query_selector(
@@ -86,6 +104,8 @@ async def strict_post_submit_verify(
             return {
                 "portal_type": portal_type,
                 "status": "failed",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": True,
                 "message": f"{label} triggered CAPTCHA after submit (not submitted).",
             }
 
@@ -98,6 +118,8 @@ async def strict_post_submit_verify(
             return {
                 "portal_type": portal_type,
                 "status": "failed",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": True,
                 "message": f"{label} form blocked by missing required fields (not submitted).",
             }
 
@@ -111,6 +133,8 @@ async def strict_post_submit_verify(
                     return {
                         "portal_type": portal_type,
                         "status": "failed",
+                        "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                        "clicked_apply": True,
                         "message": f"{label} form returned validation/server error: {err_txt[:120]}",
                     }
         except Exception:
@@ -155,18 +179,33 @@ async def strict_post_submit_verify(
                 "portal_type": portal_type,
                 "status": "failed",
                 "uncertain": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                "clicked_apply": True,
                 "message": f"{label} submission unconfirmed (no new post-submit confirmation indicator; marked uncertain to prevent duplicate retry).",
             }
 
         return {
             "portal_type": portal_type,
             "status": "applied",
+            "attempt_state": ATTEMPT_CONFIRMED,
+            "clicked_apply": True,
             "message": f"{label} application submitted and confirmed.",
         }
     except Exception as exc:
+        if submitted_clicked and not dry_run:
+            return {
+                "portal_type": portal_type,
+                "status": "uncertain",
+                "uncertain": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                "clicked_apply": True,
+                "message": f"{label} submission interrupted after click: {exc}",
+            }
         return {
             "portal_type": portal_type,
             "status": "failed",
+            "attempt_state": ATTEMPT_PRE_SUBMISSION,
+            "clicked_apply": False,
             "message": f"{label} submission failed: {exc}",
         }
 
@@ -376,6 +415,10 @@ class AdaptiveExternalApplyEngine:
                 verify_res = await self._submit_and_verify(submit_btn, "universal_custom", dry_run)
                 report["status"] = verify_res.get("status", "failed")
                 report["message"] = verify_res.get("message", "")
+                if verify_res.get("attempt_state"):
+                    report["attempt_state"] = verify_res.get("attempt_state")
+                if "clicked_apply" in verify_res:
+                    report["clicked_apply"] = bool(verify_res.get("clicked_apply"))
                 if verify_res.get("uncertain"):
                     report["uncertain"] = True
                 if report["status"] == "failed":
@@ -415,6 +458,8 @@ class AdaptiveExternalApplyEngine:
                 pass
 
             report["status"] = "failed"
+            report["attempt_state"] = "pre_submission"
+            report["clicked_apply"] = False
             if is_login_wall:
                 report["message"] = "External portal requires login/account sign-in (not submitted)."
             else:

@@ -7,6 +7,7 @@ import uuid
 
 from src.core.db.store import claim_specific_job, complete_job_lease, enqueue_job, renew_job_lease
 from src.core.json_store import update_json_atomic
+from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
 from src.core.logger import logger
 from src.core.profile_repository import ProfileRepository
 from src.core.user_context import user_id as get_user_id
@@ -154,148 +155,249 @@ async def execute_leased_apply_cycle(
     applied_results: List[Dict[str, Any]] = []
     seen_this_run: set[str] = set()
 
-    for idx, job in enumerate(apply_queue):
-        jid = job["job_id"]
-        if excluded_companies and ProfileRepository.is_company_excluded(job.get("company", ""), excluded_companies):
-            continue
-        if jid in seen_this_run:
-            continue
-        seen_this_run.add(jid)
+    register_active_worker()
+    try:
+        for idx, job in enumerate(apply_queue):
+            if is_shutting_down():
+                logger.info(f"[{label} SHUTDOWN] Server shutting down; stopping before claiming job {job.get('job_id')}.")
+                break
 
-        enqueue_job(
-            uid,
-            jid,
-            portal=portal,
-            source_workflow=source_workflow,
-            payload=job,
-            priority=10 if source_workflow == "batch_apply" else 0,
-            dry_run=dry_run,
-        )
-        claim = claim_specific_job(
-            uid,
-            jid,
-            worker_id=worker_id,
-            lease_seconds=300,
-            portal=portal,
-            source_workflow=source_workflow,
-            payload=job,
-            dry_run=dry_run,
-            allow_live_promotion=not dry_run,
-        )
-        if claim is None:
-            logger.info(f"[{label} LEASE-SKIP] Job {jid} is currently leased or blocked.")
-            continue
+            jid = job["job_id"]
+            if excluded_companies and ProfileRepository.is_company_excluded(job.get("company", ""), excluded_companies):
+                continue
+            if jid in seen_this_run:
+                continue
+            seen_this_run.add(jid)
 
-        prev_retry = int(ledger.get(jid, {}).get("retry_count", job.get("retry_count", 0)) or 0)
-        logger.info(f"[{label} {idx + 1}/{len(apply_queue)}] Applying: {job.get('title')} @ {job.get('company')}")
-
-        lease_closed = False
-        try:
-            res = await run_with_lease_heartbeat(
-                uid=uid,
-                queue_id=claim["queue_id"],
-                worker_id=worker_id,
-                coro=apply_fn(job),
-                lease_seconds=300,
-                heartbeat_interval=60.0,
+            enqueue_job(
+                uid,
+                jid,
+                portal=portal,
+                source_workflow=source_workflow,
+                payload=job,
+                priority=10 if source_workflow == "batch_apply" else 0,
+                dry_run=dry_run,
+                allow_live_promotion=not dry_run,
             )
-            res_status = res.get("status", "applied")
-            if res_status == "expired":
-                status = "expired"
-                new_retry = prev_retry
-                err_msg = res.get("message") or "Listing expired or unavailable"
-            elif res_status == "skipped":
-                status = "skipped"
-                new_retry = prev_retry
-                err_msg = res.get("message") or "Skipped"
-            elif res_status in ("failed", "error"):
-                status = "failed"
-                new_retry = prev_retry + 1
-                err_msg = res.get("message") or "Application failed"
-            else:
-                status = "applied"
-                new_retry = prev_retry
-                err_msg = None
+            claim = claim_specific_job(
+                uid,
+                jid,
+                worker_id=worker_id,
+                lease_seconds=300,
+                portal=portal,
+                source_workflow=source_workflow,
+                payload=job,
+                dry_run=dry_run,
+                allow_live_promotion=not dry_run,
+            )
+            if claim is None:
+                logger.info(f"[{label} LEASE-SKIP] Job {jid} is currently leased or blocked.")
+                continue
 
-            entry = {
-                **job,
-                "applied_at": datetime.now().isoformat(),
-                "path": res.get("path", "path_3_external_ats"),
-                "status": status,
-                "retry_count": new_retry,
-                "error_message": err_msg,
-                "dry_run": dry_run,
-                "proof_screenshot": res.get("proof_screenshot"),
-                "message": res.get("message"),
-            }
-            if res.get("uncertain") or res_status == "uncertain":
-                entry["status"] = "uncertain"
-                entry["uncertain"] = True
-                q_status = "uncertain"
-            elif status == "expired":
-                q_status = "expired"
-            elif status == "skipped":
-                q_status = "skipped"
-            else:
-                q_status = "completed" if status == "applied" else "failed"
+            prev_retry = int(ledger.get(jid, {}).get("retry_count", job.get("retry_count", 0)) or 0)
+            logger.info(f"[{label} {idx + 1}/{len(apply_queue)}] Applying: {job.get('title')} @ {job.get('company')}")
 
-            complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
-            lease_closed = True
-            ledger = record_fn(jid, entry)
-            applied_results.append({"job": job, "result": res})
+            lease_closed = False
+            try:
+                res = await run_with_lease_heartbeat(
+                    uid=uid,
+                    queue_id=claim["queue_id"],
+                    worker_id=worker_id,
+                    coro=apply_fn(job),
+                    lease_seconds=300,
+                    heartbeat_interval=60.0,
+                )
+                from src.automation.submission_state import (
+                    ATTEMPT_CONFIRMED,
+                    ATTEMPT_PRE_SUBMISSION,
+                    ATTEMPT_SUBMITTED_UNCONFIRMED,
+                    ATTEMPT_UNKNOWN,
+                    classify_attempt_state,
+                    should_requeue_on_shutdown,
+                )
 
-            if idx < len(apply_queue) - 1 and delay_seconds > 0:
-                await asyncio.sleep(delay_seconds)
-        except LeaseLostError as exc:
-            logger.warning(f"[{label}] {exc} (job={jid})")
-            lost_entry = {
-                **job,
-                "applied_at": datetime.now().isoformat(),
-                "path": "interrupted",
-                "status": "uncertain",
-                "uncertain": True,
-                "retry_count": prev_retry,
-                "error_message": str(exc),
-                "dry_run": dry_run,
-                "message": str(exc),
-            }
-            ledger = record_fn(jid, lost_entry)
-            applied_results.append({"job": job, "result": {"status": "uncertain", "uncertain": True, "message": str(exc)}})
-        except asyncio.CancelledError:
-            # Never auto-retry an interrupted submission; mark uncertain until reconciled.
-            cancel_msg = "Task cancelled mid-application; status uncertain until reconciled."
-            if not lease_closed:
-                complete_job_lease(uid, claim["queue_id"], worker_id, "uncertain", error_message=cancel_msg)
+                res_status = res.get("status", "applied")
+                raw_msg = str(res.get("message") or "")
+                attempt_state = classify_attempt_state(res)
+
+                # Preserve confirmed applied and uncertain outcomes even if shutdown started mid-flight;
+                # only requeue provably unsubmitted pre-submission failures during shutdown.
+                if should_requeue_on_shutdown(res, is_shutdown=is_shutting_down()):
+                    logger.warning(f"[{label} SHUTDOWN] Executor shut down before {jid} submitted (pre_submission); preserving queue & history.")
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "queued",
+                        error_message="Deferred cleanly during server shutdown (pre-submission).",
+                        requeue_on_shutdown=True,
+                    )
+                    lease_closed = True
+                    break
+
+                if (
+                    res.get("uncertain")
+                    or res_status == "uncertain"
+                    or (
+                        res_status in ("failed", "error")
+                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+                    )
+                    or (
+                        is_shutting_down()
+                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+                    )
+                    or (
+                        "cannot schedule new futures after shutdown" in raw_msg.lower()
+                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+                    )
+                ):
+                    status = "uncertain"
+                    new_retry = prev_retry
+                    err_msg = raw_msg or "Submission attempted or interrupted with unverified state; marked uncertain."
+                elif res_status == "expired":
+                    status = "expired"
+                    new_retry = prev_retry
+                    err_msg = raw_msg or "Listing expired or unavailable"
+                elif res_status == "skipped":
+                    status = "skipped"
+                    new_retry = prev_retry
+                    err_msg = raw_msg or "Skipped"
+                elif res_status in ("failed", "error"):
+                    status = "failed"
+                    new_retry = prev_retry + 1
+                    err_msg = raw_msg or "Application failed"
+                else:
+                    status = "applied"
+                    new_retry = prev_retry
+                    err_msg = None
+
+                entry = {
+                    **job,
+                    "applied_at": datetime.now().isoformat(),
+                    "path": res.get("path", "path_3_external_ats"),
+                    "status": status,
+                    "retry_count": new_retry,
+                    "error_message": err_msg,
+                    "dry_run": dry_run,
+                    "proof_screenshot": res.get("proof_screenshot"),
+                    "message": res.get("message") or err_msg,
+                    "attempt_state": attempt_state,
+                }
+                if status == "uncertain":
+                    entry["uncertain"] = True
+                    q_status = "uncertain"
+                elif status == "expired":
+                    q_status = "expired"
+                elif status == "skipped":
+                    q_status = "skipped"
+                else:
+                    q_status = "completed" if status == "applied" else "failed"
+
+                complete_job_lease(
+                    uid,
+                    claim["queue_id"],
+                    worker_id,
+                    q_status,
+                    error_message=err_msg,
+                    dry_run=dry_run,
+                    applied_at=entry["applied_at"],
+                    proof_screenshot=entry.get("proof_screenshot"),
+                )
                 lease_closed = True
-            cancel_entry = {
-                **job,
-                "applied_at": datetime.now().isoformat(),
-                "path": "interrupted",
-                "status": "uncertain",
-                "uncertain": True,
-                "retry_count": prev_retry,
-                "error_message": cancel_msg,
-                "dry_run": dry_run,
-                "message": cancel_msg,
-            }
-            ledger = record_fn(jid, cancel_entry)
-            raise
-        except Exception as exc:
-            logger.error(f"[{label}] Error on {job.get('title')}: {exc}")
-            err_entry = {
-                **job,
-                "applied_at": datetime.now().isoformat(),
-                "path": "error",
-                "status": "failed",
-                "retry_count": prev_retry + 1,
-                "error_message": str(exc),
-                "dry_run": dry_run,
-                "proof_screenshot": None,
-                "message": str(exc),
-            }
-            if not lease_closed:
-                complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
-            ledger = record_fn(jid, err_entry)
-            applied_results.append({"job": job, "result": {"status": "failed", "message": str(exc)}})
+                ledger = record_fn(jid, entry)
+                applied_results.append({"job": job, "result": res})
+
+                if is_shutting_down():
+                    break
+                if idx < len(apply_queue) - 1 and delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
+            except LeaseLostError as exc:
+                logger.warning(f"[{label}] {exc} (job={jid})")
+                lost_entry = {
+                    **job,
+                    "applied_at": datetime.now().isoformat(),
+                    "path": "interrupted",
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "retry_count": prev_retry,
+                    "error_message": str(exc),
+                    "dry_run": dry_run,
+                    "message": str(exc),
+                }
+                ledger = record_fn(jid, lost_entry)
+                applied_results.append({"job": job, "result": {"status": "uncertain", "uncertain": True, "message": str(exc)}})
+            except asyncio.CancelledError:
+                # Never auto-retry an interrupted submission; mark uncertain until reconciled.
+                cancel_msg = "Task cancelled mid-application; status uncertain until reconciled."
+                cancel_ts = datetime.now().isoformat()
+                if not lease_closed:
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "uncertain",
+                        error_message=cancel_msg,
+                        dry_run=dry_run,
+                        applied_at=cancel_ts,
+                    )
+                    lease_closed = True
+                cancel_entry = {
+                    **job,
+                    "applied_at": cancel_ts,
+                    "path": "interrupted",
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "retry_count": prev_retry,
+                    "error_message": cancel_msg,
+                    "dry_run": dry_run,
+                    "message": cancel_msg,
+                }
+                ledger = record_fn(jid, cancel_entry)
+                raise
+            except Exception as exc:
+                if (is_shutting_down() or "cannot schedule new futures after shutdown" in str(exc).lower()) and (not dry_run):
+                    # If an unhandled exception happened during live shutdown, err on uncertain rather than requeuing blindly.
+                    logger.warning(f"[{label} SHUTDOWN] Exception during live shutdown for {jid}: {exc}")
+                    if not lease_closed:
+                        complete_job_lease(
+                            uid,
+                            claim["queue_id"],
+                            worker_id,
+                            "uncertain",
+                            error_message=f"Shutdown interruption: {exc}",
+                            dry_run=dry_run,
+                            applied_at=datetime.now().isoformat(),
+                        )
+                    break
+                if is_shutting_down() or "cannot schedule new futures after shutdown" in str(exc).lower():
+                    logger.warning(f"[{label} SHUTDOWN] Executor shut down during {jid}; preserving queue & history.")
+                    if not lease_closed:
+                        complete_job_lease(
+                            uid,
+                            claim["queue_id"],
+                            worker_id,
+                            "queued",
+                            error_message="Deferred cleanly during server shutdown.",
+                            requeue_on_shutdown=True,
+                        )
+                    break
+                logger.error(f"[{label}] Error on {job.get('title')}: {exc}")
+                err_entry = {
+                    **job,
+                    "applied_at": datetime.now().isoformat(),
+                    "path": "error",
+                    "status": "failed",
+                    "retry_count": prev_retry + 1,
+                    "error_message": str(exc),
+                    "dry_run": dry_run,
+                    "proof_screenshot": None,
+                    "message": str(exc),
+                }
+                if not lease_closed:
+                    complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
+                ledger = record_fn(jid, err_entry)
+                applied_results.append({"job": job, "result": {"status": "failed", "message": str(exc)}})
+    finally:
+        unregister_active_worker()
 
     return applied_results, ledger

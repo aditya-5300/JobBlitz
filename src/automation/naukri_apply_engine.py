@@ -100,6 +100,15 @@ class NaukriAutoApplyEngine:
         logger.info(f"Targeting Naukri Job URL: {job_url} (Location: {location}, DryRun: {is_dry_run})")
 
         from src.automation.naukri_scraper import NaukriJobScraper
+        from src.automation.submission_state import (
+            ATTEMPT_CONFIRMED,
+            ATTEMPT_PRE_SUBMISSION,
+            ATTEMPT_SUBMITTED_UNCONFIRMED,
+            ATTEMPT_UNKNOWN,
+            advance_attempt_state,
+            classify_attempt_state,
+        )
+
         pre_health = NaukriJobScraper.check_session_health()
         if not pre_health.get("healthy"):
             logger.warning(f"[NAUKRI-AUTH] {pre_health.get('message')}")
@@ -111,6 +120,8 @@ class NaukriAutoApplyEngine:
                 "path": "auth_required",
                 "status": "failed",
                 "error_type": pre_health.get("reason", "session_expired"),
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": False,
                 "message": pre_health.get("message"),
             }
 
@@ -124,6 +135,8 @@ class NaukriAutoApplyEngine:
             "timestamp": timestamp,
             "path": "unknown",
             "status": "failed",
+            "clicked_apply": False,
+            "attempt_state": ATTEMPT_PRE_SUBMISSION,
         }
 
         try:
@@ -215,6 +228,7 @@ class NaukriAutoApplyEngine:
                     await asyncio.sleep(4)
                 popup_page = await popup_page_task
                 target_page = popup_page or page
+                result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
                 return await self._execute_path_3_external(
                     context, target_page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
                 )
@@ -226,63 +240,113 @@ class NaukriAutoApplyEngine:
 
             logger.info("Located Apply button. Initiating application...")
 
-            # Prepare to catch new popup window in case clicking redirects externally
-            popup_page_task = asyncio.create_task(self._wait_for_popup(context, timeout=6))
+            # Snapshot pre-click state so pre-existing 'Applied' text can never be treated as a new submission.
+            pre_click_applied = await self._check_easy_apply_success(page, allow_applied_button=True, job_info=job_info)
+
+            # Register popup observer BEFORE clicking Apply so fast ATS redirects are never missed.
+            popup_page_task = asyncio.create_task(self._wait_for_popup(context, timeout=8))
 
             try:
                 await apply_btn.scroll_into_view_if_needed()
             except Exception:
                 pass
+            result["clicked_apply"] = True
+            result["attempt_state"] = ATTEMPT_SUBMITTED_UNCONFIRMED
             await apply_btn.click(force=True)
-            await asyncio.sleep(3.0)
 
-            # 1. Check if a popup opened (Path 3 External ATS)
-            popup_page = await popup_page_task
-            if popup_page:
-                logger.info("Apply button opened external portal popup. Switching to Path 3.")
-                return await self._execute_path_3_external(
-                    context, popup_page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+            # Poll concurrently for popup, external redirect, fresh Easy Apply confirmation, or questionnaire
+            # instead of sleeping blindly and missing transient confirmation toasts.
+            poll_steps = 16  # 16 * 0.5s = 8.0s bounded wait
+            for _ in range(poll_steps):
+                if popup_page_task.done():
+                    try:
+                        popup_page = popup_page_task.result()
+                    except Exception:
+                        popup_page = None
+                    if popup_page:
+                        logger.info("Apply button opened external portal popup. Switching to Path 3.")
+                        result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
+                        return await self._execute_path_3_external(
+                            context, popup_page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+                        )
+
+                current_url = (page.url or "").lower()
+                if current_url and "naukri.com" not in current_url:
+                    if not popup_page_task.done():
+                        popup_page_task.cancel()
+                    logger.info(f"Page navigated to external ATS ({current_url}). Switching to Path 3.")
+                    result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
+                    return await self._execute_path_3_external(
+                        context, page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+                    )
+
+                has_questionnaire = await self._detect_in_app_questionnaire(page)
+                if has_questionnaire:
+                    if not popup_page_task.done():
+                        popup_page_task.cancel()
+                    logger.info("Detected In-App Questionnaire / Chatbot Modal. Executing Path 2...")
+                    result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
+                    return await self._execute_path_2_questionnaire(
+                        page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+                    )
+
+                is_success = await self._check_easy_apply_success(
+                    page, allow_applied_button=(not pre_click_applied), job_info=job_info
                 )
+                if is_success:
+                    if not popup_page_task.done():
+                        popup_page_task.cancel()
+                    logger.info("Path 1 (1-Click Easy Apply) succeeded!")
+                    result["path"] = "path_1_easy_apply"
+                    result["status"] = "applied"
+                    result["attempt_state"] = ATTEMPT_CONFIRMED
+                    result["message"] = "1-Click Easy Apply completed directly using your authenticated Naukri profile."
+                    result["proof_screenshot"] = None
+                    return result
 
-            # 2. Check if current page redirected to an external domain (Path 3)
-            current_url = page.url.lower()
-            if "naukri.com" not in current_url:
-                logger.info(f"Page navigated to external ATS ({current_url}). Switching to Path 3.")
-                return await self._execute_path_3_external(
-                    context, page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
-                )
+                await asyncio.sleep(0.5)
 
-            # 3. Check for 1-Click Easy Apply Success FIRST (Path 1)
-            is_success = await self._check_easy_apply_success(page)
-            if is_success:
-                logger.info("Path 1 (1-Click Easy Apply) succeeded!")
-                result["path"] = "path_1_easy_apply"
-                result["status"] = "applied"
-                result["message"] = "1-Click Easy Apply completed directly using your authenticated Naukri profile."
-                result["proof_screenshot"] = None
-                return result
-
-            # 4. Check for In-App Questionnaire / Chatbot Modal (Path 2)
-            has_questionnaire = await self._detect_in_app_questionnaire(page)
-            if has_questionnaire:
-                logger.info("Detected In-App Questionnaire / Chatbot Modal. Executing Path 2...")
-                return await self._execute_path_2_questionnaire(
-                    page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
-                )
+            if not popup_page_task.done():
+                popup_page_task.cancel()
+            else:
+                try:
+                    popup_page = popup_page_task.result()
+                    if popup_page:
+                        logger.info("Apply button opened external portal popup. Switching to Path 3.")
+                        result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
+                        return await self._execute_path_3_external(
+                            context, popup_page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+                        )
+                except Exception:
+                    pass
 
             # 5. Live mode must never mark 'applied' without portal confirmation
             if is_dry_run:
                 result["path"] = "path_1_easy_apply"
                 result["status"] = "applied"
+                result["attempt_state"] = ATTEMPT_CONFIRMED
                 result["message"] = "Apply flow verified in safe dry-run mode."
                 result["proof_screenshot"] = None
                 return result
 
+            # Capture diagnostic screenshot & sanitized DOM snippet for unconfirmed live clicks (never click Apply twice).
+            settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+            uncertain_shot = settings.SCREENSHOTS_DIR / f"naukri_uncertain_{timestamp}.png"
+            try:
+                await page.screenshot(path=str(uncertain_shot))
+                result["proof_screenshot"] = str(uncertain_shot)
+            except Exception:
+                result["proof_screenshot"] = None
+            try:
+                body_diag = ((await page.inner_text("body")) or "")[:240].replace("\n", " ").strip()
+                result["dom_diag"] = body_diag
+            except Exception:
+                pass
             result["path"] = "path_1_easy_apply"
             result["status"] = "uncertain"
             result["uncertain"] = True
+            result["attempt_state"] = ATTEMPT_SUBMITTED_UNCONFIRMED
             result["message"] = "Apply button clicked, but portal confirmation could not be verified."
-            result["proof_screenshot"] = None
             return result
 
         except Exception as e:
@@ -294,7 +358,17 @@ class NaukriAutoApplyEngine:
                 result["proof_screenshot"] = str(err_proof)
             except Exception:
                 pass
-            result["status"] = "error"
+            cur_state = result.get("attempt_state")
+            if result.get("clicked_apply"):
+                cur_state = advance_attempt_state(cur_state, ATTEMPT_SUBMITTED_UNCONFIRMED)
+            if (not is_dry_run) and cur_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN, ATTEMPT_CONFIRMED):
+                # Never mark post-click or Path 2/3 mid-flight exceptions as safe to retry in Live Mode.
+                result["status"] = "uncertain"
+                result["uncertain"] = True
+                result["attempt_state"] = cur_state
+            else:
+                result["status"] = "error"
+                result["attempt_state"] = cur_state or ATTEMPT_PRE_SUBMISSION
             result["message"] = str(e)
             return result
 
@@ -416,31 +490,106 @@ class NaukriAutoApplyEngine:
                 pass
         return None
 
-    async def _check_easy_apply_success(self, page: Page) -> bool:
-        """Check if application success message, banner, or toast appeared."""
-        success_selectors = [
-            ":has-text('Applied to')",
-            "div:has-text('Applied to')",
-            "span:has-text('Applied to')",
+    async def _check_easy_apply_success(
+        self,
+        page: Page,
+        allow_applied_button: bool = True,
+        job_info: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Check if a genuine Naukri Easy Apply confirmation banner, toast, or button transition appeared."""
+        url_lower = (page.url or "").lower()
+        if any(tok in url_lower for tok in ("nlogin", "/login", "captcha", "access-denied")):
+            return False
+
+        # Reject mismatched job ID if URL clearly belongs to a different Naukri job listing.
+        target_jid = str((job_info or {}).get("job_id") or "").strip()
+        if target_jid and target_jid.isdigit() and len(target_jid) >= 6 and "job-listings" in url_lower:
+            url_nums = re.findall(r"\d{6,}", url_lower)
+            if url_nums and target_jid not in url_nums:
+                return False
+
+        # Restrict to application-specific toast/status containers (never bare page-wide :has-text
+        # that can match job descriptions or sidebars).
+        toast_selectors = [
             ".apply-message",
             ".success-message",
-            "div:has-text('Application sent')",
-            "div:has-text('Successfully applied')",
-            "div:has-text('Applied successfully')",
-            "button:has-text('Applied')",
-            ".already-applied",
             ".applied-msg",
             ".apply-success-container",
+            ".apply-banner",
+            ".naukri-toast",
+            "[class*='apply-status']",
+            "[class*='toast']",
         ]
-        for sel in success_selectors:
+        negative_phrases = (
+            "unsuccessful",
+            "not applied",
+            "failed",
+            "could not",
+            "unable to",
+            "error",
+            "try again",
+            "already applied",
+            "expired",
+            "closed",
+        )
+        confirm_phrases = (
+            "applied to",
+            "application sent",
+            "successfully applied",
+            "applied successfully",
+            "you have applied",
+        )
+
+        def _norm_text(raw: str) -> str:
+            return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (raw or "").lower())).strip()
+
+        target_title = _norm_text(str((job_info or {}).get("title") or ""))
+        target_comp = _norm_text(str((job_info or {}).get("company") or ""))
+
+        for sel in toast_selectors:
             try:
                 el = await page.query_selector(sel)
                 if el and await el.is_visible():
                     txt = (await el.inner_text()).strip().lower()
-                    if "applied" in txt or "application sent" in txt:
+                    if len(txt) > 160 or any(neg in txt for neg in negative_phrases):
+                        continue
+                    if any(phrase in txt for phrase in confirm_phrases):
+                        if "applied to " in txt:
+                            after = txt.split("applied to ", 1)[1].strip(" .!:\n\t")
+                            is_generic = _norm_text(after) in (
+                                "this job",
+                                "the job",
+                                "this role",
+                                "the role",
+                                "this position",
+                                "position",
+                                "job",
+                            )
+                            if not is_generic:
+                                if not target_title:
+                                    continue
+                                if " at " in after:
+                                    role_part, comp_part = after.split(" at ", 1)
+                                else:
+                                    role_part, comp_part = after, ""
+                                if _norm_text(role_part) != target_title:
+                                    continue
+                                if comp_part and (not target_comp or _norm_text(comp_part) != target_comp):
+                                    continue
                         return True
             except Exception:
                 pass
+
+        if allow_applied_button:
+            for sel in ("button:has-text('Applied')", ".already-applied", "[class*='already-applied']"):
+                try:
+                    el = await page.query_selector(sel)
+                    if el and await el.is_visible():
+                        txt = (await el.inner_text()).strip().lower()
+                        if txt == "applied" or "already applied" in txt or "applied on" in txt:
+                            return True
+                except Exception:
+                    pass
         return False
 
     # =========================================================================
@@ -505,8 +654,15 @@ class NaukriAutoApplyEngine:
         job_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Iteratively answer screening questions in the Naukri chatbot/drawer."""
+        from src.automation.submission_state import (
+            ATTEMPT_CONFIRMED,
+            ATTEMPT_PRE_SUBMISSION,
+            ATTEMPT_SUBMITTED_UNCONFIRMED,
+        )
+
         logger.info("Executing Path 2: Answering in-app screening questions...")
         answered_questions = []
+        submitted_in_drawer = False
 
         # Find active modal or drawer container
         modal_container = None
@@ -525,7 +681,7 @@ class NaukriAutoApplyEngine:
             await asyncio.sleep(1.5)
 
             # Check if finished
-            if await self._check_easy_apply_success(page):
+            if await self._check_easy_apply_success(page, job_info=job_info):
                 logger.info("Questionnaire submitted and verified successfully!")
                 break
 
@@ -543,6 +699,8 @@ class NaukriAutoApplyEngine:
                 return {
                     "path": "path_2_in_app_questionnaire",
                     "status": "failed",
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
                     "message": f"Portal presented non-answerable prompt '{q_text}' (not submitted).",
                     "dry_run": dry_run,
                 }
@@ -645,17 +803,21 @@ class NaukriAutoApplyEngine:
                 "button:has-text('Send'), span.send-btn, button[type='submit'], .quick-reply-btn"
             )
             if next_btn and await next_btn.is_visible():
+                submitted_in_drawer = True
                 await next_btn.click(force=True)
                 await asyncio.sleep(1.5)
             else:
+                submitted_in_drawer = True
                 await page.keyboard.press("Enter")
                 await asyncio.sleep(1)
 
-        if not dry_run and not await self._check_easy_apply_success(page):
+        if not dry_run and not await self._check_easy_apply_success(page, job_info=job_info):
             return {
                 "path": "path_2_in_app_questionnaire",
                 "status": "uncertain",
                 "uncertain": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": submitted_in_drawer,
                 "message": (
                     f"Completed {len(answered_questions)} screening questions, "
                     "but portal submission confirmation could not be verified."
@@ -668,6 +830,8 @@ class NaukriAutoApplyEngine:
         return {
             "path": "path_2_in_app_questionnaire",
             "status": "applied",
+            "attempt_state": ATTEMPT_CONFIRMED,
+            "clicked_apply": submitted_in_drawer,
             "message": f"Successfully completed {len(answered_questions)} screening questions using Profile Repository.",
             "questions_answered": answered_questions,
             "proof_screenshot": None,
@@ -849,8 +1013,16 @@ class NaukriAutoApplyEngine:
             if fill_rep.get("status") == "failed":
                 status = "failed"
 
+        from src.automation.submission_state import (
+            ATTEMPT_CONFIRMED,
+            ATTEMPT_PRE_SUBMISSION,
+            ATTEMPT_SUBMITTED_UNCONFIRMED,
+            classify_attempt_state,
+        )
+
         # 5. Workday Final Submit handling if Workday
         workday_uncertain = False
+        verify_res: Dict[str, Any] = {}
         if is_workday and not dry_run and status != "failed":
             from src.automation.ats_engine import strict_post_submit_verify
 
@@ -864,6 +1036,17 @@ class NaukriAutoApplyEngine:
             if workday_uncertain:
                 status = "uncertain"
 
+        sub_state = verify_res if verify_res else fill_rep
+        if is_workday and status == "failed" and not verify_res:
+            explicit_attempt_state = ATTEMPT_PRE_SUBMISSION
+            sub_clicked = False
+        elif is_workday and dry_run and status == "applied":
+            explicit_attempt_state = ATTEMPT_CONFIRMED
+            sub_clicked = False
+        else:
+            explicit_attempt_state = classify_attempt_state(sub_state)
+            sub_clicked = bool(sub_state.get("clicked_apply", False))
+
         out = {
             "path": "path_3_external_ats",
             "ats_type": ats_type,
@@ -873,6 +1056,8 @@ class NaukriAutoApplyEngine:
             "message": message,
             "proof_screenshot": proof,
             "dry_run": dry_run,
+            "attempt_state": explicit_attempt_state,
+            "clicked_apply": sub_clicked,
         }
         if workday_uncertain or fill_rep.get("uncertain") or fill_rep.get("status") == "uncertain":
             out["uncertain"] = True

@@ -334,8 +334,12 @@ def _mark_application_uncertain_in_session(
     portal: str,
     reason: str,
     payload: Optional[Dict[str, Any]] = None,
+    dry_run: Optional[bool] = None,
+    applied_at: Optional[str] = None,
+    proof_screenshot: Optional[str] = None,
+    source_workflow: Optional[str] = None,
 ) -> None:
-    """Ensure interrupted live/ambiguous submissions are flagged uncertain until reconciled."""
+    """Flag ambiguous/interrupted submissions uncertain while preserving prior history metadata."""
     rec = s.execute(
         select(ApplicationRecord).where(
             ApplicationRecord.user_id == uid,
@@ -344,26 +348,62 @@ def _mark_application_uncertain_in_session(
     ).scalar_one_or_none()
     if rec is None:
         job_data = dict(payload or {})
+        effective_dry = bool(job_data.get("dry_run", False)) if dry_run is None else bool(dry_run)
         job_data.update(
             {
                 "job_id": job_id,
                 "source": portal,
                 "status": "uncertain",
                 "uncertain": True,
-                "dry_run": bool(job_data.get("dry_run", False)),
+                "dry_run": effective_dry,
                 "error_message": reason,
                 "message": reason,
             }
         )
+        if applied_at:
+            job_data["applied_at"] = applied_at
+        if proof_screenshot:
+            job_data["proof_screenshot"] = proof_screenshot
+        if source_workflow:
+            job_data["source_workflow"] = source_workflow
         s.add(_build_app_record(uid, job_id, job_data, portal=portal))
         return
 
     if _is_confirmed_live_record(rec):
         return
+    # Preserve prior Dry-Run or earlier attempt snapshot inside extra_json before transitioning to uncertain.
+    raw = dict(rec.extra_json or {})
+    history = list(raw.get("previous_history") or [])
+    history.append(
+        {
+            "status": rec.status,
+            "dry_run": bool(rec.dry_run),
+            "applied_at": rec.applied_at,
+            "path": rec.path,
+            "uncertain": bool(rec.uncertain),
+        }
+    )
+    raw["previous_history"] = history[-5:]
+    if dry_run is not None:
+        rec.dry_run = bool(dry_run)
+        raw["dry_run"] = bool(dry_run)
+    if applied_at:
+        rec.applied_at = applied_at
+        raw["applied_at"] = applied_at
+    if proof_screenshot:
+        rec.proof_screenshot = proof_screenshot
+        raw["proof_screenshot"] = proof_screenshot
+    if source_workflow:
+        raw["source_workflow"] = source_workflow
     rec.status = "uncertain"
     rec.uncertain = True
     rec.error_message = reason
     rec.message = reason
+    raw["status"] = "uncertain"
+    raw["uncertain"] = True
+    raw["error_message"] = reason
+    raw["message"] = reason
+    rec.extra_json = raw
 
 
 def _reclaim_expired_in_session(s, uid: Optional[str] = None) -> int:
@@ -1039,6 +1079,10 @@ def complete_job_lease(
     worker_id: str,
     final_status: str,
     error_message: Optional[str] = None,
+    dry_run: Optional[bool] = None,
+    applied_at: Optional[str] = None,
+    proof_screenshot: Optional[str] = None,
+    requeue_on_shutdown: bool = False,
 ) -> bool:
     """Release a job-level lease after verifying active ownership (rejects stale workers)."""
     now = utc_now()
@@ -1056,6 +1100,8 @@ def complete_job_lease(
         item.last_error = error_message
         item.lease_owner = None
         item.lease_expires_at = None
+        if requeue_on_shutdown and final_status == "queued" and item.attempts > 0:
+            item.attempts -= 1
         if final_status == "uncertain":
             _mark_application_uncertain_in_session(
                 s,
@@ -1064,8 +1110,54 @@ def complete_job_lease(
                 item.portal,
                 error_message or "Interrupted or uncertain application state.",
                 payload=item.payload_json,
+                dry_run=dry_run,
+                applied_at=applied_at,
+                proof_screenshot=proof_screenshot,
+                source_workflow=item.source_workflow,
             )
         return True
+
+
+def generate_historical_reconciliation_report(uid: str) -> Dict[str, Any]:
+    """Read-only correlation of uncertain live queue attempts, shutdown errors, and overwritten Dry-Run records."""
+    ensure_user_migrated(uid)
+    with get_session() as s:
+        q_rows = s.execute(select(JobQueueItem).where(JobQueueItem.user_id == uid)).scalars().all()
+        app_rows = s.execute(select(ApplicationRecord).where(ApplicationRecord.user_id == uid)).scalars().all()
+        app_by_id = {r.job_id: r for r in app_rows}
+
+        uncertain_live_queue = [
+            r for r in q_rows if r.status == "uncertain" and not bool((r.payload_json or {}).get("dry_run", True))
+        ]
+        shutdown_failed_apps = [
+            r for r in app_rows if "cannot schedule new futures after shutdown" in str(r.error_message or "").lower()
+        ]
+        verified_overwritten = [
+            r
+            for r in shutdown_failed_apps
+            if any(
+                (h.get("status") in ("applied", "submitted") and h.get("dry_run"))
+                for h in ((r.extra_json or {}).get("previous_history") or [])
+            )
+        ]
+        untracked_shutdown_dry_run = [
+            r
+            for r in shutdown_failed_apps
+            if r not in verified_overwritten and bool(r.dry_run)
+        ]
+
+        return {
+            "uncertain_live_queue_count": len(uncertain_live_queue),
+            "uncertain_live_with_app_record": sum(1 for r in uncertain_live_queue if r.job_id in app_by_id),
+            "shutdown_failed_count": len(shutdown_failed_apps),
+            "verified_overwritten_dry_run_count": len(verified_overwritten),
+            "potential_untracked_overwrites_count": len(untracked_shutdown_dry_run),
+            "recovery_limitations": (
+                "Pre-Phase-2.4.3 shutdown overwrites lacked extra_json.previous_history; "
+                "distinguishing newly failed vs overwritten Dry-Run records requires backup/log correlation."
+            ),
+            "recovery_action_required": "Manual review via /api/jobs/reconcile; no automatic live retries.",
+        }
 
 
 def reconcile_uncertain_job(uid: str, job_id: str, resolution: str = "mark_failed") -> bool:

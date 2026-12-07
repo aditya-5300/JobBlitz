@@ -17,6 +17,77 @@ _USER_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
 _PROCESS_LOCK_GUARD = threading.Lock()
 _PROCESS_LOCK_HANDLE: Optional[Any] = None
 _PROCESS_LOCK_ROOT: Optional[Path] = None
+_SHUTDOWN_EVENT = threading.Event()
+_ACTIVE_WORKERS_COND = threading.Condition()
+_ACTIVE_WORKERS: int = 0
+_RELEASE_LOCK_ON_LAST_WORKER: bool = False
+
+
+def mark_shutting_down() -> None:
+    """Signal active background loops to drain and stop scheduling new work."""
+    _SHUTDOWN_EVENT.set()
+
+
+def is_shutting_down() -> bool:
+    """Return True when server/executor shutdown is in progress."""
+    return _SHUTDOWN_EVENT.is_set()
+
+
+def reset_shutdown_flag() -> None:
+    """Clear the shutdown signal (used on fresh startup or in isolated tests)."""
+    _SHUTDOWN_EVENT.clear()
+
+
+def register_active_worker() -> None:
+    """Track an active background apply/cron worker so shutdown waits for cleanup."""
+    global _ACTIVE_WORKERS
+    with _ACTIVE_WORKERS_COND:
+        _ACTIVE_WORKERS += 1
+
+
+def unregister_active_worker() -> None:
+    """Release an active worker registration and notify shutdown waiters."""
+    global _ACTIVE_WORKERS, _RELEASE_LOCK_ON_LAST_WORKER
+    should_release = False
+    with _ACTIVE_WORKERS_COND:
+        _ACTIVE_WORKERS = max(0, _ACTIVE_WORKERS - 1)
+        if _ACTIVE_WORKERS == 0:
+            _ACTIVE_WORKERS_COND.notify_all()
+            if _RELEASE_LOCK_ON_LAST_WORKER:
+                _RELEASE_LOCK_ON_LAST_WORKER = False
+                should_release = True
+    if should_release:
+        release_process_lock()
+
+
+def get_active_worker_count() -> int:
+    """Return the number of currently registered active workers."""
+    with _ACTIVE_WORKERS_COND:
+        return _ACTIVE_WORKERS
+
+
+def request_deferred_lock_release() -> bool:
+    """Return True if no active workers remain; otherwise arm deferred release on last worker."""
+    global _RELEASE_LOCK_ON_LAST_WORKER
+    with _ACTIVE_WORKERS_COND:
+        if _ACTIVE_WORKERS == 0:
+            _RELEASE_LOCK_ON_LAST_WORKER = False
+            return True
+        _RELEASE_LOCK_ON_LAST_WORKER = True
+        return False
+
+
+def wait_for_active_workers(timeout: float = 8.0) -> bool:
+    """Block until active workers finish draining or timeout expires."""
+    import time as _time
+    deadline = _time.monotonic() + max(0.0, float(timeout))
+    with _ACTIVE_WORKERS_COND:
+        while _ACTIVE_WORKERS > 0:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                return False
+            _ACTIVE_WORKERS_COND.wait(timeout=remaining)
+        return True
 
 
 def _resolve_storage_root(storage_root: Optional[Path] = None) -> Path:
@@ -68,12 +139,17 @@ def acquire_process_lock(storage_root: Optional[Path] = None) -> Path:
 
         _PROCESS_LOCK_HANDLE = fh
         _PROCESS_LOCK_ROOT = root
+        _SHUTDOWN_EVENT.clear()
+        with _ACTIVE_WORKERS_COND:
+            global _RELEASE_LOCK_ON_LAST_WORKER
+            _RELEASE_LOCK_ON_LAST_WORKER = False
         return lock_path
 
 
 def release_process_lock() -> None:
     """Release the OS-level process lock held by this process, if any."""
     global _PROCESS_LOCK_HANDLE, _PROCESS_LOCK_ROOT
+    _SHUTDOWN_EVENT.set()
     with _PROCESS_LOCK_GUARD:
         fh = _PROCESS_LOCK_HANDLE
         _PROCESS_LOCK_HANDLE = None

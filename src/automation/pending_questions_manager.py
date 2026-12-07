@@ -214,69 +214,133 @@ class PendingQuestionsManager:
             )
 
         from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
+        from src.automation.submission_state import (
+            ATTEMPT_CONFIRMED,
+            ATTEMPT_SUBMITTED_UNCONFIRMED,
+            ATTEMPT_UNKNOWN,
+            classify_attempt_state,
+            should_requeue_on_shutdown,
+        )
+        from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
 
+        register_active_worker()
         try:
-            app_res = await run_with_lease_heartbeat(
-                uid=uid,
-                queue_id=claim["queue_id"],
-                worker_id=worker_id,
-                coro=safe_playwright_exec(_reapply_job, job_url, job_location, dry_run),
-                lease_seconds=300,
-                heartbeat_interval=60.0,
+            try:
+                app_res = await run_with_lease_heartbeat(
+                    uid=uid,
+                    queue_id=claim["queue_id"],
+                    worker_id=worker_id,
+                    coro=safe_playwright_exec(_reapply_job, job_url, job_location, dry_run),
+                    lease_seconds=300,
+                    heartbeat_interval=60.0,
+                )
+            except LeaseLostError as exc:
+                return {"status": "uncertain", "message": str(exc)}
+            except asyncio.CancelledError:
+                complete_job_lease(
+                    uid,
+                    claim["queue_id"],
+                    worker_id,
+                    "uncertain",
+                    error_message="Re-apply cancelled mid-flight; status uncertain until reconciled.",
+                    dry_run=dry_run,
+                    applied_at=datetime.now().isoformat(),
+                )
+                raise
+            except Exception as exc:
+                if (is_shutting_down() or "cannot schedule new futures after shutdown" in str(exc).lower()) and (not dry_run):
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "uncertain",
+                        error_message=f"Re-apply interrupted during shutdown: {exc}",
+                        dry_run=dry_run,
+                        applied_at=datetime.now().isoformat(),
+                    )
+                    return {"status": "uncertain", "uncertain": True, "message": str(exc)}
+                complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
+                raise
+
+            attempt_state = classify_attempt_state(app_res)
+            res_status = app_res.get("status", "applied")
+            if should_requeue_on_shutdown(app_res, is_shutdown=is_shutting_down()):
+                complete_job_lease(
+                    uid,
+                    claim["queue_id"],
+                    worker_id,
+                    "queued",
+                    error_message="Deferred cleanly during server shutdown (pre-submission).",
+                    requeue_on_shutdown=True,
+                )
+                return {"status": "deferred_shutdown", "job_id": job_id, "message": "Re-apply deferred cleanly during shutdown."}
+
+            # Update ledger transactionally
+            is_uncertain = bool(
+                app_res.get("uncertain")
+                or res_status == "uncertain"
+                or (
+                    attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+                    and (
+                        is_shutting_down()
+                        or (not dry_run and res_status not in ("expired", "skipped"))
+                    )
+                )
             )
-        except LeaseLostError as exc:
-            return {"status": "uncertain", "message": str(exc)}
-        except asyncio.CancelledError:
+            if attempt_state == ATTEMPT_CONFIRMED and not is_uncertain:
+                final_status = res_status
+            elif is_uncertain:
+                final_status = "uncertain"
+            else:
+                final_status = res_status
+
+            entry = {
+                "job_id": job_id,
+                "title": job_info.get("title") or ledger.get(job_id, {}).get("title", "GenAI Position"),
+                "company": job_info.get("company") or ledger.get(job_id, {}).get("company", "Target Company"),
+                "url": job_url,
+                "location": job_location,
+                "applied_at": datetime.now().isoformat(),
+                "path": app_res.get("path", "path_2_in_app_questionnaire"),
+                "status": final_status,
+                "dry_run": dry_run,
+                "proof_screenshot": app_res.get("proof_screenshot"),
+                "message": app_res.get("message"),
+                "attempt_state": attempt_state,
+            }
+            if is_uncertain:
+                entry["status"] = "uncertain"
+                entry["uncertain"] = True
+                q_status = "uncertain"
+            else:
+                q_status = "completed" if final_status in ["applied", "applied_successfully", "dry_run_verified"] else "failed"
             complete_job_lease(
                 uid,
                 claim["queue_id"],
                 worker_id,
-                "uncertain",
-                error_message="Re-apply cancelled mid-flight; status uncertain until reconciled.",
+                q_status,
+                error_message=app_res.get("message"),
+                dry_run=dry_run,
+                applied_at=entry["applied_at"],
+                proof_screenshot=entry.get("proof_screenshot"),
             )
-            raise
-        except Exception as exc:
-            complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
-            raise
+            scraper._record_ledger_entry(job_id, entry)
 
-        # Update ledger transactionally
-        res_status = app_res.get("status", "applied")
-        entry = {
-            "job_id": job_id,
-            "title": job_info.get("title") or ledger.get(job_id, {}).get("title", "GenAI Position"),
-            "company": job_info.get("company") or ledger.get(job_id, {}).get("company", "Target Company"),
-            "url": job_url,
-            "location": job_location,
-            "applied_at": datetime.now().isoformat(),
-            "path": app_res.get("path", "path_2_in_app_questionnaire"),
-            "status": res_status,
-            "dry_run": dry_run,
-            "proof_screenshot": app_res.get("proof_screenshot"),
-            "message": app_res.get("message"),
-        }
-        if app_res.get("uncertain") or res_status == "uncertain":
-            entry["status"] = "uncertain"
-            entry["uncertain"] = True
-            q_status = "uncertain"
-        else:
-            q_status = "completed" if res_status in ["applied", "applied_successfully", "dry_run_verified"] else "failed"
-        complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=app_res.get("message"))
-        scraper._record_ledger_entry(job_id, entry)
+            # Remove from pending only when confirmed applied or listing has no active Apply button
+            msg_lower = str(app_res.get("message") or "").lower()
+            no_longer_actionable = (
+                "could not identify an active apply button" in msg_lower
+                or "already applied" in msg_lower
+                or "already submitted" in msg_lower
+            )
+            if (not is_uncertain and final_status in ["applied", "applied_successfully", "dry_run_verified"]) or no_longer_actionable:
+                self.remove_pending(job_id)
 
-        # Remove from pending only when confirmed applied or listing has no active Apply button
-        msg_lower = str(app_res.get("message") or "").lower()
-        no_longer_actionable = (
-            "could not identify an active apply button" in msg_lower
-            or "already applied" in msg_lower
-            or "already submitted" in msg_lower
-        )
-        is_uncertain = bool(app_res.get("uncertain") or res_status == "uncertain")
-        if (not is_uncertain and res_status in ["applied", "applied_successfully", "dry_run_verified"]) or no_longer_actionable:
-            self.remove_pending(job_id)
-
-        return {
-            "status": "resolved_and_applied",
-            "job_id": job_id,
-            "answer_saved": answer,
-            "application_result": app_res,
-        }
+            return {
+                "status": "resolved_and_applied",
+                "job_id": job_id,
+                "answer_saved": answer,
+                "application_result": app_res,
+            }
+        finally:
+            unregister_active_worker()

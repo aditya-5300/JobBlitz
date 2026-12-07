@@ -74,23 +74,29 @@ async def safe_playwright_exec(coro_fn: Callable[..., Coroutine[Any, Any, Any]],
 
     If the awaiting asyncio task is cancelled while the worker thread is still running,
     wait for the worker thread to finish before propagating CancelledError so per-user
-    execution locks are never released prematurely.
+    execution locks and active-worker registrations are never released prematurely.
     """
+    from src.core.locks import register_active_worker, unregister_active_worker
+
+    register_active_worker()
     fut = asyncio.ensure_future(asyncio.to_thread(run_playwright_in_proactor_loop, coro_fn, *args, **kwargs))
     cancelled = None
-    while True:
-        try:
-            result = await asyncio.shield(fut)
-            if cancelled is not None:
-                raise cancelled
-            return result
-        except asyncio.CancelledError as exc:
-            if cancelled is None:
-                cancelled = exc
-            if fut.done():
-                raise cancelled
-            # Keep waiting for the worker thread to finish before releasing caller's lock.
-            await asyncio.sleep(0.05)
+    try:
+        while True:
+            try:
+                result = await asyncio.shield(fut)
+                if cancelled is not None:
+                    raise cancelled
+                return result
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+                if fut.done():
+                    raise cancelled
+                # Keep waiting for the worker thread to finish before releasing caller's lock/worker registration.
+                await asyncio.sleep(0.05)
+    finally:
+        unregister_active_worker()
 
 
 _STATE_LOCKS_GUARD = threading.Lock()
