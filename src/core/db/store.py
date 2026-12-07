@@ -5,7 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import shutil
 import threading
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from src.core.db.engine import get_database_url, get_session
@@ -402,6 +402,187 @@ def recover_expired_leases(uid: Optional[str] = None) -> int:
         return _reclaim_expired_in_session(s, uid=uid)
 
 
+def compute_discovery_priority(age_days: Optional[int], date_unknown: bool = False) -> int:
+    """Map posting age into freshness priority buckets (newest first, date_unknown lowest)."""
+    if date_unknown or age_days is None:
+        return 10
+    if age_days <= 0:
+        return 100
+    if age_days <= 3:
+        return 80
+    if age_days <= 7:
+        return 60
+    if age_days <= 14:
+        return 40
+    return 20
+
+
+def _effective_queue_priority(item: JobQueueItem, now: datetime) -> Tuple[int, float, int]:
+    """Compute effective queue priority with anti-starvation aging (+5 every 6h, capped at +80)."""
+    created = _ensure_utc(item.created_at) or now
+    waited_hours = max(0.0, (now - created).total_seconds() / 3600.0)
+    aging_bonus = min(80, int(waited_hours // 6) * 5)
+    # Sort key: higher effective priority first, then older created_at, then lower id.
+    return (int(item.priority or 0) + aging_bonus, -created.timestamp(), -int(item.id or 0))
+
+
+def _enqueue_one_in_session(
+    s,
+    uid: str,
+    job_id: str,
+    portal: str,
+    source_workflow: str,
+    payload: Optional[Dict[str, Any]],
+    priority: int,
+    dry_run: Optional[bool],
+    backlog_cap: int,
+    allow_live_promotion: bool = False,
+) -> Dict[str, Any]:
+    """Transactionally enqueue one job with mode separation, COUNT/LIMIT capacity control, and deferred preservation."""
+    job_payload = dict(payload or {})
+    effective_dry = bool(job_payload.get("dry_run", True)) if dry_run is None else bool(dry_run)
+    job_payload["dry_run"] = effective_dry
+
+    app_row = s.execute(
+        select(ApplicationRecord).where(
+            ApplicationRecord.user_id == uid,
+            ApplicationRecord.job_id == job_id,
+        )
+    ).scalar_one_or_none()
+    if _is_blocking_app_record(app_row, dry_run=effective_dry):
+        return {"enqueued": False, "reason": "already_applied_or_uncertain"}
+
+    # Partial unique index uq_job_queue_active_user_job backs active queued/leased claims.
+    active_q = s.execute(
+        select(JobQueueItem).where(
+            JobQueueItem.user_id == uid,
+            JobQueueItem.job_id == job_id,
+            JobQueueItem.status.in_(("queued", "leased")),
+        )
+    ).scalar_one_or_none()
+    if active_q is not None:
+        if active_q.status == "leased":
+            return {"enqueued": False, "reason": "already_queued_or_leased", "queue_id": active_q.id}
+        active_dry = bool((active_q.payload_json or {}).get("dry_run", True))
+        if active_dry != effective_dry:
+            # Never consume or overwrite a queued live job during a dry-run scan.
+            if effective_dry and not active_dry:
+                return {"enqueued": False, "reason": "live_queued_preserved", "queue_id": active_q.id}
+            # Never silently promote dry-run queued work to live without explicit authorization.
+            if (not effective_dry) and active_dry:
+                if not allow_live_promotion:
+                    return {"enqueued": False, "reason": "dry_run_queued_not_promoted", "queue_id": active_q.id}
+                updated_payload = dict(active_q.payload_json or {})
+                updated_payload["dry_run"] = False
+                active_q.payload_json = updated_payload
+        if priority > active_q.priority:
+            active_q.priority = priority
+        return {"enqueued": False, "reason": "already_queued_or_leased", "queue_id": active_q.id}
+
+    # Check if an earlier deferred entry exists for this job so we promote it rather than duplicating.
+    deferred_q = s.execute(
+        select(JobQueueItem).where(
+            JobQueueItem.user_id == uid,
+            JobQueueItem.job_id == job_id,
+            JobQueueItem.status == "deferred",
+        )
+    ).scalar_one_or_none()
+
+    queued_count = int(
+        s.execute(
+            select(func.count(JobQueueItem.id)).where(
+                JobQueueItem.user_id == uid,
+                JobQueueItem.status == "queued",
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    displaced_job_id = None
+    target_status = "queued"
+    if queued_count >= backlog_cap:
+        lowest = s.execute(
+            select(JobQueueItem)
+            .where(JobQueueItem.user_id == uid, JobQueueItem.status == "queued")
+            .order_by(JobQueueItem.priority.asc(), JobQueueItem.created_at.asc(), JobQueueItem.id.asc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if lowest is not None and int(priority) > int(lowest.priority or 0):
+            # Move displaced lower-priority opportunity to 'deferred' (never 'expired') so it stays recoverable.
+            lowest.status = "deferred"
+            lowest.last_error = f"Deferred by higher-priority job {job_id} at backlog limit ({backlog_cap})."
+            displaced_job_id = lowest.job_id
+        else:
+            # Store overflow opportunity as 'deferred' rather than silently dropping it.
+            target_status = "deferred"
+
+    if deferred_q is not None:
+        deferred_q.status = target_status
+        deferred_q.priority = max(int(deferred_q.priority or 0), int(priority))
+        deferred_q.payload_json = job_payload
+        deferred_q.source_workflow = source_workflow
+        deferred_q.last_error = (
+            f"Queue backlog saturated ({backlog_cap}); deferred for reconsideration."
+            if target_status == "deferred"
+            else None
+        )
+        s.flush()
+        if target_status == "deferred":
+            return {
+                "enqueued": False,
+                "deferred": True,
+                "reason": "queue_backlog_saturated",
+                "queued_count": queued_count,
+                "max_queue_backlog": backlog_cap,
+                "queue_id": deferred_q.id,
+            }
+        res = {"enqueued": True, "queue_id": deferred_q.id}
+        if displaced_job_id:
+            res["displaced_job_id"] = displaced_job_id
+        return res
+
+    item = JobQueueItem(
+        user_id=uid,
+        job_id=job_id,
+        portal=portal,
+        source_workflow=source_workflow,
+        title=str(job_payload.get("title", ""))[:256],
+        company=str(job_payload.get("company", ""))[:256],
+        url=str(job_payload.get("url") or job_payload.get("job_url") or ""),
+        location=str(job_payload.get("location", ""))[:256],
+        payload_json=job_payload,
+        status=target_status,
+        priority=priority,
+        attempts=0,
+        max_attempts=3,
+        last_error=(
+            f"Queue backlog saturated ({backlog_cap}); deferred for reconsideration."
+            if target_status == "deferred"
+            else None
+        ),
+    )
+    s.add(item)
+    try:
+        s.flush()
+    except IntegrityError:
+        s.rollback()
+        return {"enqueued": False, "reason": "already_queued_or_leased"}
+
+    if target_status == "deferred":
+        return {
+            "enqueued": False,
+            "deferred": True,
+            "reason": "queue_backlog_saturated",
+            "queued_count": queued_count,
+            "max_queue_backlog": backlog_cap,
+            "queue_id": item.id,
+        }
+    res = {"enqueued": True, "queue_id": item.id}
+    if displaced_job_id:
+        res["displaced_job_id"] = displaced_job_id
+    return res
+
+
 def enqueue_job(
     uid: str,
     job_id: str,
@@ -410,61 +591,150 @@ def enqueue_job(
     payload: Optional[Dict[str, Any]] = None,
     priority: int = 0,
     dry_run: Optional[bool] = None,
+    max_queue_backlog: int = 1000,
+    allow_live_promotion: bool = False,
 ) -> Dict[str, Any]:
-    """Deduplicated enqueue into SQLite job_queue, respecting dry-run vs live separation."""
+    """Deduplicated enqueue into SQLite job_queue, respecting dry-run vs live separation and backlog limits."""
     ensure_user_migrated(uid)
-    job_payload = dict(payload or {})
-    effective_dry = bool(job_payload.get("dry_run", True)) if dry_run is None else bool(dry_run)
-    job_payload["dry_run"] = effective_dry
-
+    backlog_cap = max(1, int(max_queue_backlog or 1000))
     with get_session(immediate=True) as s:
         _reclaim_expired_in_session(s, uid=uid)
-
-        app_row = s.execute(
-            select(ApplicationRecord).where(
-                ApplicationRecord.user_id == uid,
-                ApplicationRecord.job_id == job_id,
-            )
-        ).scalar_one_or_none()
-        if _is_blocking_app_record(app_row, dry_run=effective_dry):
-            return {"enqueued": False, "reason": "already_applied_or_uncertain"}
-
-        # Partial unique index uq_job_queue_active_user_job backs this check at the database level
-        # so two concurrent workers can never both insert active claims for the same job.
-        active_q = s.execute(
-            select(JobQueueItem).where(
-                JobQueueItem.user_id == uid,
-                JobQueueItem.job_id == job_id,
-                JobQueueItem.status.in_(("queued", "leased")),
-            )
-        ).scalar_one_or_none()
-        if active_q is not None:
-            if priority > active_q.priority and active_q.status == "queued":
-                active_q.priority = priority
-            return {"enqueued": False, "reason": "already_queued_or_leased", "queue_id": active_q.id}
-
-        item = JobQueueItem(
-            user_id=uid,
+        return _enqueue_one_in_session(
+            s,
+            uid=uid,
             job_id=job_id,
             portal=portal,
             source_workflow=source_workflow,
-            title=str(job_payload.get("title", ""))[:256],
-            company=str(job_payload.get("company", ""))[:256],
-            url=str(job_payload.get("url") or job_payload.get("job_url") or ""),
-            location=str(job_payload.get("location", ""))[:256],
-            payload_json=job_payload,
-            status="queued",
+            payload=payload,
             priority=priority,
-            attempts=0,
-            max_attempts=3,
+            dry_run=dry_run,
+            backlog_cap=backlog_cap,
+            allow_live_promotion=allow_live_promotion,
         )
-        s.add(item)
-        try:
-            s.flush()
-        except IntegrityError:
-            s.rollback()
-            return {"enqueued": False, "reason": "already_queued_or_leased"}
-        return {"enqueued": True, "queue_id": item.id}
+
+
+def enqueue_jobs_bulk(
+    uid: str,
+    jobs: List[Dict[str, Any]],
+    portal: str = "naukri",
+    source_workflow: str = "batch_apply",
+    dry_run: Optional[bool] = None,
+    max_queue_backlog: int = 1000,
+    allow_live_promotion: bool = False,
+) -> Dict[str, Any]:
+    """Enqueue multiple discovered jobs in a single immediate SQLite transaction for high throughput."""
+    ensure_user_migrated(uid)
+    backlog_cap = max(1, int(max_queue_backlog or 1000))
+    enqueued_count = 0
+    deferred_count = 0
+    displaced_count = 0
+    backlog_saturated = False
+
+    with get_session(immediate=True) as s:
+        _reclaim_expired_in_session(s, uid=uid)
+        for job in jobs:
+            jid = job.get("job_id")
+            if not jid:
+                continue
+            age_days = job.get("age_days", 0)
+            date_unknown = bool(job.get("date_unknown", False))
+            priority = int(job.get("priority") or compute_discovery_priority(age_days, date_unknown=date_unknown))
+            res = _enqueue_one_in_session(
+                s,
+                uid=uid,
+                job_id=jid,
+                portal=portal,
+                source_workflow=source_workflow,
+                payload=job,
+                priority=priority,
+                dry_run=dry_run,
+                backlog_cap=backlog_cap,
+                allow_live_promotion=allow_live_promotion,
+            )
+            if res.get("enqueued"):
+                enqueued_count += 1
+                if res.get("displaced_job_id"):
+                    displaced_count += 1
+            elif res.get("deferred") or res.get("reason") == "queue_backlog_saturated":
+                deferred_count += 1
+                backlog_saturated = True
+    return {
+        "enqueued": enqueued_count,
+        "deferred": deferred_count,
+        "displaced": displaced_count,
+        "backlog_saturated": backlog_saturated,
+    }
+
+
+def mark_queue_items_status(uid: str, updates: Dict[str, Tuple[str, Optional[str]]]) -> int:
+    """Update status/last_error on queued items (e.g. skipped/expired during pre-apply revalidation)."""
+    if not updates:
+        return 0
+    ensure_user_migrated(uid)
+    changed = 0
+    with get_session(immediate=True) as s:
+        rows = s.execute(
+            select(JobQueueItem).where(
+                JobQueueItem.user_id == uid,
+                JobQueueItem.job_id.in_(list(updates.keys())),
+                JobQueueItem.status.in_(("queued", "deferred")),
+            )
+        ).scalars().all()
+        for row in rows:
+            new_status, err_msg = updates[row.job_id]
+            row.status = new_status
+            if err_msg is not None:
+                row.last_error = err_msg
+            changed += 1
+    return changed
+
+
+def requeue_deferred_jobs(
+    uid: str,
+    max_queue_backlog: int = 1000,
+    dry_run: Optional[bool] = None,
+) -> int:
+    """Promote capacity-deferred jobs back into queued status when backlog slots open."""
+    ensure_user_migrated(uid)
+    backlog_cap = max(1, int(max_queue_backlog or 1000))
+    promoted = 0
+    with get_session(immediate=True) as s:
+        queued_count = int(
+            s.execute(
+                select(func.count(JobQueueItem.id)).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.status == "queued",
+                )
+            ).scalar_one()
+            or 0
+        )
+        available_slots = max(0, backlog_cap - queued_count)
+        if available_slots <= 0:
+            return 0
+        deferred_rows = s.execute(
+            select(JobQueueItem)
+            .where(JobQueueItem.user_id == uid, JobQueueItem.status == "deferred")
+            .order_by(JobQueueItem.priority.desc(), JobQueueItem.created_at.asc(), JobQueueItem.id.asc())
+        ).scalars().all()
+        for row in deferred_rows:
+            if promoted >= available_slots:
+                break
+            row_dry = bool((row.payload_json or {}).get("dry_run", True))
+            if dry_run is not None and row_dry != bool(dry_run):
+                continue
+            active_conflict = s.execute(
+                select(JobQueueItem.id).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.job_id == row.job_id,
+                    JobQueueItem.status.in_(("queued", "leased")),
+                )
+            ).scalar_one_or_none()
+            if active_conflict is not None:
+                continue
+            row.status = "queued"
+            row.last_error = None
+            promoted += 1
+    return promoted
 
 
 def _queue_item_to_dict(item: JobQueueItem) -> Dict[str, Any]:
@@ -484,6 +754,7 @@ def _queue_item_to_dict(item: JobQueueItem) -> Dict[str, Any]:
         "attempts": item.attempts,
         "lease_owner": item.lease_owner,
         "lease_expires_at": item.lease_expires_at.isoformat() if item.lease_expires_at else None,
+        "created_at": item.created_at.isoformat() if item.created_at else None,
     }
 
 
@@ -493,25 +764,30 @@ def claim_next_job(
     lease_seconds: int = 300,
     source_workflow: Optional[str] = None,
     portal: Optional[str] = None,
+    dry_run: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Atomically claim the next queued job for uid and acquire a job-level lease."""
+    """Atomically claim the next queued job for uid using freshness priority + anti-starvation aging."""
     ensure_user_migrated(uid)
     now = utc_now()
     with get_session(immediate=True) as s:
         _reclaim_expired_in_session(s, uid=uid)
-        stmt = (
-            select(JobQueueItem)
-            .where(JobQueueItem.user_id == uid, JobQueueItem.status == "queued")
-            .order_by(JobQueueItem.priority.desc(), JobQueueItem.created_at.asc(), JobQueueItem.id.asc())
-            .limit(1)
+        stmt = select(JobQueueItem).where(
+            JobQueueItem.user_id == uid,
+            JobQueueItem.status == "queued",
         )
         if source_workflow:
             stmt = stmt.where(JobQueueItem.source_workflow == source_workflow)
         if portal:
             stmt = stmt.where(JobQueueItem.portal == portal)
-        item = s.execute(stmt).scalar_one_or_none()
-        if item is None:
+        candidates = s.execute(stmt).scalars().all()
+        if dry_run is not None:
+            candidates = [
+                c for c in candidates
+                if bool((c.payload_json or {}).get("dry_run", True)) == bool(dry_run)
+            ]
+        if not candidates:
             return None
+        item = max(candidates, key=lambda c: _effective_queue_priority(c, now))
         item.status = "leased"
         item.lease_owner = worker_id
         item.claimed_at = now
@@ -519,6 +795,36 @@ def claim_next_job(
         item.attempts += 1
         s.flush()
         return _queue_item_to_dict(item)
+
+
+def expire_stale_queued_jobs(uid: str, max_age_days: int = 30) -> int:
+    """Expire queued backlog items whose estimated age exceeds max_age_days."""
+    ensure_user_migrated(uid)
+    now = utc_now()
+    limit_days = max(0, int(max_age_days or 30))
+    expired_count = 0
+    with get_session(immediate=True) as s:
+        queued = s.execute(
+            select(JobQueueItem).where(
+                JobQueueItem.user_id == uid,
+                JobQueueItem.status == "queued",
+            )
+        ).scalars().all()
+        for item in queued:
+            payload = dict(item.payload_json or {})
+            base_age = payload.get("age_days")
+            date_unknown = bool(payload.get("date_unknown"))
+            created = _ensure_utc(item.created_at) or now
+            elapsed_days = max(0.0, (now - created).total_seconds() / 86400.0)
+            if base_age is not None and not date_unknown:
+                est_age = float(base_age) + elapsed_days
+            else:
+                est_age = elapsed_days
+            if est_age > float(limit_days):
+                item.status = "expired"
+                item.last_error = f"Listing expired in backlog (estimated age {est_age:.1f}d > {limit_days}d limit)."
+                expired_count += 1
+    return expired_count
 
 
 def claim_specific_job(
@@ -530,8 +836,9 @@ def claim_specific_job(
     source_workflow: str = "resolve_question",
     payload: Optional[Dict[str, Any]] = None,
     dry_run: Optional[bool] = None,
+    allow_live_promotion: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Atomically claim a specific job_id without blocking other jobs."""
+    """Atomically claim a specific job_id without blocking other jobs, enforcing mode separation."""
     ensure_user_migrated(uid)
     now = utc_now()
     job_payload = dict(payload or {})
@@ -560,6 +867,17 @@ def claim_specific_job(
         if active is not None:
             if active.status == "leased" and active.lease_owner != worker_id:
                 return None
+            if active.status == "queued":
+                active_dry = bool((active.payload_json or {}).get("dry_run", True))
+                if effective_dry and not active_dry:
+                    # Never let dry-run claim/consume a live queued job.
+                    return None
+                if (not effective_dry) and active_dry:
+                    if not allow_live_promotion:
+                        return None
+                    updated_payload = dict(active.payload_json or {})
+                    updated_payload["dry_run"] = False
+                    active.payload_json = updated_payload
             item = active
         else:
             item = JobQueueItem(
@@ -946,7 +1264,82 @@ def save_cron_state(uid: str, state: Dict[str, Any]) -> None:
         if "total_cycles" in state:
             rec.total_cycles = int(state["total_cycles"] or 0)
         if "latest_summary" in state:
-            rec.latest_summary_json = state["latest_summary"]
+            # Preserve discovery_state across scheduler history updates so feed cursors & telemetry survive.
+            existing_disc = None
+            if isinstance(rec.latest_summary_json, dict) and "discovery_state" in rec.latest_summary_json:
+                existing_disc = rec.latest_summary_json["discovery_state"]
+            new_summary = dict(state["latest_summary"]) if isinstance(state["latest_summary"], dict) else {}
+            if existing_disc is not None and "discovery_state" not in new_summary:
+                new_summary["discovery_state"] = existing_disc
+            rec.latest_summary_json = new_summary if (state["latest_summary"] is not None or existing_disc is not None) else None
+
+
+def get_queue_summary(uid: str) -> Dict[str, Any]:
+    """Return persistent queue and application counts for the dashboard."""
+    ensure_user_migrated(uid)
+    with get_session() as s:
+        q_rows = s.execute(select(JobQueueItem).where(JobQueueItem.user_id == uid)).scalars().all()
+        app_rows = s.execute(select(ApplicationRecord).where(ApplicationRecord.user_id == uid)).scalars().all()
+        cron_rec = s.get(CronStateRecord, uid)
+
+        queued_rows = [r for r in q_rows if r.status == "queued"]
+        queued = len(queued_rows)
+        queued_live = sum(1 for r in queued_rows if not bool((r.payload_json or {}).get("dry_run", True)))
+        queued_dry_run = queued - queued_live
+        deferred = sum(1 for r in q_rows if r.status == "deferred")
+        processing = sum(1 for r in q_rows if r.status == "leased")
+        expired = sum(1 for r in q_rows if r.status == "expired")
+
+        confirmed_live = sum(1 for r in app_rows if _is_confirmed_live_record(r))
+        dry_run_count = sum(1 for r in app_rows if bool(r.dry_run) and not _is_confirmed_live_record(r))
+        uncertain = sum(1 for r in app_rows if (r.status or "").strip().lower() == "uncertain")
+        failed = sum(1 for r in app_rows if (r.status or "").strip().lower() == "failed")
+
+        discovery_state = {}
+        if cron_rec and isinstance(cron_rec.latest_summary_json, dict):
+            discovery_state = dict(cron_rec.latest_summary_json.get("discovery_state") or {})
+
+        return {
+            "queued": queued,
+            "queued_live": queued_live,
+            "queued_dry_run": queued_dry_run,
+            "deferred": deferred,
+            "processing": processing,
+            "expired": expired,
+            "confirmed_live": confirmed_live,
+            "dry_run": dry_run_count,
+            "failed": failed,
+            "uncertain": uncertain,
+            "discovered": int(discovery_state.get("discovered", 0) or 0),
+            "eligible": int(discovery_state.get("eligible", 0) or 0),
+            "backlog_saturated": bool(discovery_state.get("backlog_saturated", False)),
+            "deferred_discovery": bool(discovery_state.get("deferred_discovery", False)),
+            "feed_cursor": int(discovery_state.get("feed_cursor", 0) or 0),
+            "feed_pages": dict(discovery_state.get("feed_pages") or {}),
+            "last_scan_at": discovery_state.get("last_scan_at"),
+        }
+
+
+def load_discovery_state(uid: str) -> Dict[str, Any]:
+    """Load persisted discovery cursor and latest scan counters for uid."""
+    state = load_cron_state(uid) or {}
+    summary = state.get("latest_summary") or {}
+    if isinstance(summary, dict):
+        return dict(summary.get("discovery_state") or {})
+    return {}
+
+
+def save_discovery_state(uid: str, discovery_state: Dict[str, Any]) -> None:
+    """Persist discovery cursor and latest scan counters in CronStateRecord.latest_summary_json."""
+    ensure_user_migrated(uid)
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None:
+            rec = CronStateRecord(user_id=uid)
+            s.add(rec)
+        summary = dict(rec.latest_summary_json or {}) if isinstance(rec.latest_summary_json, dict) else {}
+        summary["discovery_state"] = dict(discovery_state or {})
+        rec.latest_summary_json = summary
 
 
 def list_active_cron_users() -> List[Dict[str, Any]]:

@@ -17,8 +17,12 @@ class Settings(BaseSettings):
     SERVICE_URLS: dict = {}
     CRON_INTERVAL_SECONDS: int = 3600
     CRON_DRY_RUN: bool = True
-    APPLY_LIMIT: int = 5
-    MAX_JOB_AGE_DAYS: int = 20
+    APPLY_LIMIT: int = 100
+    MAX_JOB_AGE_DAYS: int = 30
+    MAX_PAGES_PER_FEED: int = 50
+    MAX_DISCOVERED_JOBS: int = 1000
+    MAX_QUEUE_BACKLOG: int = 1000
+    MAX_QUEUE_BACKLOG_LIMIT: int = 5000
 
     # Base Paths
     PROJECT_ROOT: Path = BASE_DIR
@@ -173,6 +177,10 @@ def load_user_settings(uid):
                     if key in SECRET_SETTING_FIELDS and isinstance(item, str):
                         item = decrypt_secret(item)
                     setattr(value, key, item)
+            # Preserve existing live automation limits when CRON_DRY_RUN was saved as False
+            # without an explicit APPLY_LIMIT preference so existing live users are not silently bumped.
+            if raw_cfg.get("CRON_DRY_RUN") is False and "APPLY_LIMIT" not in raw_cfg:
+                value.APPLY_LIMIT = 5
     if (value.DATA_DIR / "google_service_account.json").is_file(): value.GOOGLE_APPLICATION_CREDENTIALS=str(value.DATA_DIR / "google_service_account.json")
     if (value.DATA_DIR / "gmail_client.json").is_file(): value.GMAIL_CLIENT_SECRET_FILE=str(value.DATA_DIR / "gmail_client.json")
     value.ensure_directories()

@@ -140,6 +140,29 @@ class NaukriAutoApplyEngine:
                 result["message"] = dom_health.get("message")
                 return result
 
+            # Check for genuine expired/closed job listing text only after auth health passes
+            # (never classify login walls, CAPTCHAs, or transient load failures as expired).
+            try:
+                body_snippet = ((await page.inner_text("body")) or "")[:3000].lower()
+                if any(
+                    tok in body_snippet
+                    for tok in (
+                        "job you are looking for is expired",
+                        "this job is no longer available",
+                        "no longer accepting applications",
+                        "job has expired",
+                        "this job has been closed",
+                    )
+                ):
+                    logger.info(f"[NAUKRI-EXPIRED] Listing closed/expired: {job_url}")
+                    result["path"] = "listing_expired"
+                    result["status"] = "expired"
+                    result["error_type"] = "listing_expired"
+                    result["message"] = "Job listing is expired or closed on Naukri."
+                    return result
+            except Exception:
+                pass
+
             # Extract company name and check candidate's exclusion blacklist
             comp_name = ""
             comp_el = await page.query_selector(

@@ -782,6 +782,7 @@
                         <div>
                             <label class="block text-slate-400 mb-1">Timeframe Filter</label>
                             <select id="scrape-max-age" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-mono text-slate-200">
+                                <option value="30" selected>Last 30 Days (&le; 30d)</option>
                                 <option value="20">Last 20 Days (&le; 20d)</option>
                                 <option value="14">Last 14 Days (&le; 14d)</option>
                                 <option value="7">Last 7 Days (&le; 7d)</option>
@@ -790,9 +791,12 @@
                         <div>
                             <label class="block text-slate-400 mb-1">Batch Application Limit</label>
                             <select id="scrape-batch-limit" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-mono text-slate-200">
-                                <option value="5">Apply to Top 5 Fresh Jobs</option>
-                                <option value="3">Apply to Top 3 Fresh Jobs</option>
-                                <option value="10">Apply to Top 10 Fresh Jobs</option>
+                                <option value="5" selected>Apply to Top 5 Jobs</option>
+                                <option value="3">Apply to Top 3 Jobs</option>
+                                <option value="10">Apply to Top 10 Jobs</option>
+                                <option value="25">Apply to Top 25 Jobs</option>
+                                <option value="50">Apply to Top 50 Jobs</option>
+                                <option value="100">Apply to Top 100 Jobs</option>
                             </select>
                         </div>
                         <div>
@@ -918,6 +922,20 @@
                                 <span>Refresh</span>
                             </button>
                         </div>
+                    </div>
+
+                    <!-- DISCOVERY & BACKLOG TELEMETRY BAR -->
+                    <div id="queue-backlog-telemetry" class="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800/80 text-[11px]">
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Discovered</span><span id="q-stat-discovered" class="font-mono font-bold text-slate-200">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Eligible</span><span id="q-stat-eligible" class="font-mono font-bold text-sky-300">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Queued</span><span id="q-stat-queued" class="font-mono font-bold text-indigo-300">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Deferred</span><span id="q-stat-deferred" class="font-mono font-bold text-purple-300">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Processing</span><span id="q-stat-processing" class="font-mono font-bold text-amber-300">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Expired</span><span id="q-stat-expired" class="font-mono font-bold text-slate-400">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Confirmed Live</span><span id="q-stat-confirmed-live" class="font-mono font-bold text-emerald-400">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Dry-Run</span><span id="q-stat-dry-run" class="font-mono font-bold text-cyan-400">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Failed</span><span id="q-stat-failed" class="font-mono font-bold text-rose-400">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Uncertain</span><span id="q-stat-uncertain" class="font-mono font-bold text-orange-400">0</span></div>
                     </div>
 
                     <!-- QUICK KPI FILTER CHIPS -->
@@ -1241,7 +1259,10 @@
                     <div class="profile-fields">
                         <label>Search interval (minutes)<input id="worker-interval" type="number" min="1" step="1" required></label>
                         <label>Maximum jobs per cycle<input id="worker-limit" type="number" min="1" max="100" step="1" required></label>
-                        <label>Maximum job age (days)<input id="worker-age" type="number" min="1" step="1" required></label>
+                        <label>Maximum job age (days)<input id="worker-age" type="number" min="1" max="30" step="1" required></label>
+                        <label>Max pages per feed<input id="worker-max-pages" type="number" min="1" max="50" step="1" required></label>
+                        <label>Max discovered per scan<input id="worker-max-discovered" type="number" min="1" max="1000" step="1" required></label>
+                        <label>Max queue backlog<input id="worker-max-backlog" type="number" min="1" max="5000" step="1" required></label>
                         <label class="check-row"><input id="worker-dry-run" type="checkbox">Preview applications without submitting</label>
                     </div>
                     <details class="connection-details mt-6 pt-5 border-t border-slate-800"><summary>Advanced connection settings</summary><p class="card-description">Change a service address only if your connection requires it.</p><div id="connection-fields" class="profile-fields"></div></details>
@@ -3025,10 +3046,40 @@
                 if (document.getElementById('chip-count-errors')) document.getElementById('chip-count-errors').innerText = errors;
                 if (document.getElementById('chip-count-pending')) document.getElementById('chip-count-pending').innerText = pending;
 
-                // 4. Render Table with Active Filters
+                // 4. Refresh persistent SQLite Queue & Discovery Telemetry
+                refreshQueueBacklogTelemetry();
+
+                // 5. Render Table with Active Filters
                 applyLedgerFilters();
             } catch (err) {
                 console.error("Error loading applied jobs history:", err);
+            }
+        }
+
+        async function refreshQueueBacklogTelemetry() {
+            try {
+                const res = await fetch('/api/queue/status');
+                if (!res.ok) return;
+                const data = await res.json();
+                const s = data.summary || {};
+                const map = {
+                    'q-stat-discovered': s.discovered ?? 0,
+                    'q-stat-eligible': s.eligible ?? 0,
+                    'q-stat-queued': s.queued ?? 0,
+                    'q-stat-deferred': s.deferred ?? 0,
+                    'q-stat-processing': s.processing ?? 0,
+                    'q-stat-expired': s.expired ?? 0,
+                    'q-stat-confirmed-live': s.confirmed_live ?? 0,
+                    'q-stat-dry-run': s.dry_run ?? 0,
+                    'q-stat-failed': s.failed ?? 0,
+                    'q-stat-uncertain': s.uncertain ?? 0,
+                };
+                for (const [id, val] of Object.entries(map)) {
+                    const el = document.getElementById(id);
+                    if (el) el.innerText = val;
+                }
+            } catch (e) {
+                console.debug('Queue telemetry refresh skipped:', e);
             }
         }
 
@@ -3933,7 +3984,7 @@ function populateAccountProfile(profile,refreshProjects=true){
 async function loadAccountPanel(){
  const response=await fetch('/api/auth/me');if(!response.ok)return;const account=await response.json();document.getElementById('account-name').textContent=account.name+' · '+account.email;
  const profile=await(await fetch('/api/profile')).json();populateAccountProfile(profile);
- const worker=await(await fetch('/api/settings/worker')).json();document.getElementById('worker-interval').value=worker.CRON_INTERVAL_SECONDS/60;document.getElementById('worker-limit').value=worker.APPLY_LIMIT;document.getElementById('worker-age').value=worker.MAX_JOB_AGE_DAYS;document.getElementById('worker-dry-run').checked=worker.CRON_DRY_RUN;
+ const worker=await(await fetch('/api/settings/worker')).json();document.getElementById('worker-interval').value=worker.CRON_INTERVAL_SECONDS/60;document.getElementById('worker-limit').value=worker.APPLY_LIMIT;document.getElementById('worker-age').value=worker.MAX_JOB_AGE_DAYS;document.getElementById('worker-max-pages').value=worker.MAX_PAGES_PER_FEED??50;document.getElementById('worker-max-discovered').value=worker.MAX_DISCOVERED_JOBS??1000;document.getElementById('worker-max-backlog').value=worker.MAX_QUEUE_BACKLOG??1000;document.getElementById('worker-dry-run').checked=worker.CRON_DRY_RUN;
  const container=document.getElementById('connection-fields');container.replaceChildren();for(const [key,value] of Object.entries(worker.SERVICE_URLS||{})){const label=document.createElement('label');label.append(document.createTextNode(key.replace(/^https?_/, '').replaceAll('_',' ')));const input=document.createElement('input');input.type=key==='smtp_host'?'text':'url';input.value=value;input.dataset.serviceKey=key;label.append(input);container.append(label);}
  accountPanelReady=true;
 }
@@ -3944,7 +3995,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  document.getElementById('preferences-form').onsubmit=event=>submitAccountForm(event,'preferences-message',async()=>{const profile=await saveAccountPart(profile=>{profile.preferences={...(profile.preferences||{}),keywords:splitProfileList('user-keywords'),target_locations:splitProfileList('user-targets',';'),target_domains:splitProfileList('user-domains')};profile.skills=splitProfileList('user-skills');profile.experience={...(profile.experience||{}),current_company:document.getElementById('user-employer').value.trim(),current_designation:document.getElementById('user-job-title').value.trim()};profile.education={...(profile.education||{}),degree:document.getElementById('user-degree').value.trim(),university:document.getElementById('user-university').value.trim()};});populateAccountProfile(profile,false);});
  document.getElementById('add-project').onclick=()=>addProjectRow();
  document.getElementById('projects-form').onsubmit=event=>submitAccountForm(event,'projects-message',()=>saveAccountPart(profile=>{profile.projects=Array.from(document.querySelectorAll('#project-list .project-row')).map(row=>{const project={...row.projectData};project.id ||= crypto.randomUUID();row.querySelectorAll('[data-project-field]').forEach(input=>{const key=input.dataset.projectField;project[key]=key==='stack'?input.value.split(',').map(v=>v.trim()).filter(Boolean):key==='key_highlights'?input.value.split('\n').map(v=>v.trim()).filter(Boolean):input.value.trim();});return project;});}));
- document.getElementById('worker-settings-form').onsubmit=event=>submitAccountForm(event,'worker-message',async()=>{const urls={};document.querySelectorAll('[data-service-key]').forEach(input=>urls[input.dataset.serviceKey]=input.value.trim());const body={SERVICE_URLS:urls,CRON_INTERVAL_SECONDS:Number(document.getElementById('worker-interval').value)*60,APPLY_LIMIT:Number(document.getElementById('worker-limit').value),MAX_JOB_AGE_DAYS:Number(document.getElementById('worker-age').value),CRON_DRY_RUN:document.getElementById('worker-dry-run').checked};const response=await fetch('/api/settings/worker',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const result=await response.json();if(!response.ok)throw Error(result.detail||'Unable to save settings.');});
+ document.getElementById('worker-settings-form').onsubmit=event=>submitAccountForm(event,'worker-message',async()=>{const urls={};document.querySelectorAll('[data-service-key]').forEach(input=>urls[input.dataset.serviceKey]=input.value.trim());const body={SERVICE_URLS:urls,CRON_INTERVAL_SECONDS:Number(document.getElementById('worker-interval').value)*60,APPLY_LIMIT:Number(document.getElementById('worker-limit').value),MAX_JOB_AGE_DAYS:Number(document.getElementById('worker-age').value),MAX_PAGES_PER_FEED:Number(document.getElementById('worker-max-pages').value),MAX_DISCOVERED_JOBS:Number(document.getElementById('worker-max-discovered').value),MAX_QUEUE_BACKLOG:Number(document.getElementById('worker-max-backlog').value),CRON_DRY_RUN:document.getElementById('worker-dry-run').checked};const response=await fetch('/api/settings/worker',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const result=await response.json();if(!response.ok)throw Error(result.detail||'Unable to save settings.');});
  document.getElementById('integration-upload-form').onsubmit=event=>submitAccountForm(event,'integration-message',async()=>{const file=document.getElementById('integration-file').files[0];if(!file)throw Error('Choose a credential file first.');const body=new FormData();body.append('file',file);const response=await fetch('/api/settings/credentials/'+document.getElementById('integration-kind').value,{method:'POST',body});const result=await response.json();if(!response.ok)throw Error(result.detail||'Unable to upload.');});
 });
 </script>

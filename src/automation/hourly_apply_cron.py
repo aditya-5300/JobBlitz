@@ -151,6 +151,7 @@ class HourlyApplyCron:
         self.active_portals: List[str] = ["naukri"]
         # Explicit UI-provided dry_run override; falls back to settings.CRON_DRY_RUN when None
         self.dry_run: Optional[bool] = None
+        self._cycle_in_progress: bool = False
         self._load_history()
 
     def set_active_portals(self, portals: List[str]) -> None:
@@ -257,8 +258,20 @@ class HourlyApplyCron:
             "dry_run": self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN,
         }
 
+    @staticmethod
+    def _compute_next_run_after_cycle(
+        cycle_start: datetime,
+        cycle_end: datetime,
+        interval_seconds: int,
+    ) -> datetime:
+        """Compute next aligned 60-minute tick, skipping missed intervals if a cycle overruns."""
+        interval = max(60, int(interval_seconds))
+        elapsed = max(0.0, (cycle_end - cycle_start).total_seconds())
+        missed_intervals = int(elapsed // interval)
+        return cycle_start + timedelta(seconds=(missed_intervals + 1) * interval)
+
     async def _cron_loop(self) -> None:
-        """Loop running every hour, honoring persisted next_run cooldown on restart."""
+        """Loop running on a 60-minute cadence, honoring restart cooldown and skipping missed ticks on overrun."""
         initial_delay = self._compute_initial_delay_seconds()
         if initial_delay > 0:
             logger.info(f"[CRON] Cooldown active on startup; waiting {initial_delay:.1f}s until {self.next_run}.")
@@ -269,20 +282,25 @@ class HourlyApplyCron:
                 return
 
         while self.is_running:
+            sleep_seconds = float(self.DEFAULT_INTERVAL_SECONDS)
             try:
                 from config.settings import load_user_settings
-                from src.core.user_context import user_id,current_settings
+                from src.core.user_context import user_id, current_settings
                 current_settings.set(load_user_settings(user_id()))
-                self.DEFAULT_INTERVAL_SECONDS=max(60,settings.CRON_INTERVAL_SECONDS)
-                self.recipient_email=ProfileRepository().load().get("personal",{}).get("email", "")
-                now = datetime.now()
-                self.last_run = now.isoformat()
-                self.next_run = (now + timedelta(seconds=self.DEFAULT_INTERVAL_SECONDS)).isoformat()
+                self.DEFAULT_INTERVAL_SECONDS = max(60, settings.CRON_INTERVAL_SECONDS)
+                self.recipient_email = ProfileRepository().load().get("personal", {}).get("email", "")
+                cycle_start = datetime.now()
+                self.last_run = cycle_start.isoformat()
                 self.total_cycles += 1
 
                 effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
                 logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
                 summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
+
+                cycle_end = datetime.now()
+                next_dt = self._compute_next_run_after_cycle(cycle_start, cycle_end, self.DEFAULT_INTERVAL_SECONDS)
+                self.next_run = next_dt.isoformat()
+                sleep_seconds = max(1.0, (next_dt - cycle_end).total_seconds())
                 self._save_history(summary)
 
                 # Send email report
@@ -294,14 +312,27 @@ class HourlyApplyCron:
             except Exception as e:
                 logger.error(f"[CRON] Error during hourly cycle: {e}")
 
-            # Sleep 1 hour
-            await asyncio.sleep(self.DEFAULT_INTERVAL_SECONDS)
+            await asyncio.sleep(sleep_seconds)
 
     async def run_single_cycle(self, dry_run: bool = False, portals: Optional[list] = None) -> Dict[str, Any]:
-        """Execute one autonomous apply cycle across multi-portal feeds safely with Proactor loop."""
-        if portals is None:
-            portals = ["naukri"]
-        return await safe_playwright_exec(_execute_scraper_cycle, dry_run, portals, "autopilot")
+        """Execute one autonomous apply cycle across multi-portal feeds safely, preventing same-scheduler overlap."""
+        if self._cycle_in_progress:
+            logger.warning("[CRON] Previous autopilot cycle still in progress; skipping overlapping cycle.")
+            return {
+                "status": "skipped_overlap",
+                "message": "Previous autopilot cycle is still in progress.",
+                "jobs_scraped": 0,
+                "jobs_targeted": 0,
+                "applications_executed": [],
+                "dry_run": dry_run,
+            }
+        self._cycle_in_progress = True
+        try:
+            if portals is None:
+                portals = ["naukri"]
+            return await safe_playwright_exec(_execute_scraper_cycle, dry_run, portals, "autopilot")
+        finally:
+            self._cycle_in_progress = False
 
     async def _send_email_report(self, cycle_data: Dict[str, Any]) -> bool:
         """Format and dispatch the email summary report to the candidate."""

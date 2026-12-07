@@ -244,6 +244,7 @@ class Phase2SqliteQueueTests(unittest.TestCase):
 
 
 from tests.test_phase2_1_regressions import Phase21RegressionTests  # noqa: E402,F401
+from tests.test_phase2_4_regressions import Phase24DiscoveryAndBacklogTests  # noqa: E402,F401
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ import pytz
 from fastapi import FastAPI, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 # Enforce Windows Proactor Event Loop Policy for Playwright subprocesses
 if sys.platform == "win32":
@@ -193,8 +193,8 @@ class NaukriApplyRequest(BaseModel):
 
 
 class ScrapeAndApplyRequest(BaseModel):
-    limit: int = 5
-    max_age_days: int = 20
+    limit: int = Field(default=5, ge=1, le=100)
+    max_age_days: int = Field(default=30, ge=1, le=30)
     location: str = ""
     dry_run: bool = True
     excluded_companies: Optional[List[str]] = None
@@ -1208,11 +1208,13 @@ async def reconcile_job_api(req: ReconcileJobRequest):
 
 @app.get("/api/queue/status")
 async def get_queue_status_api():
-    """Return active and recent Phase 2 SQLite job_queue items for the authenticated user."""
-    from src.core.db.store import list_queue_items
+    """Return active/recent SQLite job_queue items plus Phase 2.4 discovery/backlog summary."""
+    from src.core.db.store import get_queue_summary, list_queue_items
     from src.core.user_context import user_id
-    items = list_queue_items(user_id())
-    return {"count": len(items), "items": items}
+    uid = user_id()
+    items = list_queue_items(uid)
+    summary = get_queue_summary(uid)
+    return {"count": len(items), "items": items, "summary": summary}
 
 
 @app.get("/api/logs/recent")
@@ -1630,21 +1632,54 @@ async def chat_negotiation_api(req: ChatMessageRequest):
 @app.get("/api/settings/worker")
 async def worker_settings():
     from config.service_urls import DEFAULT_URLS
-    return {"SERVICE_URLS":{**DEFAULT_URLS,**settings.SERVICE_URLS},"CRON_INTERVAL_SECONDS":settings.CRON_INTERVAL_SECONDS,"CRON_DRY_RUN":settings.CRON_DRY_RUN,"APPLY_LIMIT":settings.APPLY_LIMIT,"MAX_JOB_AGE_DAYS":settings.MAX_JOB_AGE_DAYS}
+    return {
+        "SERVICE_URLS": {**DEFAULT_URLS, **settings.SERVICE_URLS},
+        "CRON_INTERVAL_SECONDS": settings.CRON_INTERVAL_SECONDS,
+        "CRON_DRY_RUN": settings.CRON_DRY_RUN,
+        "APPLY_LIMIT": settings.APPLY_LIMIT,
+        "MAX_JOB_AGE_DAYS": settings.MAX_JOB_AGE_DAYS,
+        "MAX_PAGES_PER_FEED": getattr(settings, "MAX_PAGES_PER_FEED", 50),
+        "MAX_DISCOVERED_JOBS": getattr(settings, "MAX_DISCOVERED_JOBS", 1000),
+        "MAX_QUEUE_BACKLOG": getattr(settings, "MAX_QUEUE_BACKLOG", 1000),
+    }
 
 @app.post("/api/settings/worker")
 async def save_worker_settings(data: Dict[str, Any]):
-    allowed={"SERVICE_URLS","CRON_INTERVAL_SECONDS","CRON_DRY_RUN","APPLY_LIMIT","MAX_JOB_AGE_DAYS"}
-    if set(data)-allowed: return JSONResponse({"detail":"Unsupported setting"},400)
+    allowed = {
+        "SERVICE_URLS",
+        "CRON_INTERVAL_SECONDS",
+        "CRON_DRY_RUN",
+        "APPLY_LIMIT",
+        "MAX_JOB_AGE_DAYS",
+        "MAX_PAGES_PER_FEED",
+        "MAX_DISCOVERED_JOBS",
+        "MAX_QUEUE_BACKLOG",
+    }
+    if set(data) - allowed:
+        return JSONResponse({"detail": "Unsupported setting"}, 400)
     try:
-        if "CRON_INTERVAL_SECONDS" in data and int(data["CRON_INTERVAL_SECONDS"])<60: raise ValueError("Interval must be at least 60 seconds")
-        if "APPLY_LIMIT" in data and not 1<=int(data["APPLY_LIMIT"])<=100: raise ValueError("Apply limit must be 1 to 100")
-        for key,url in data.get("SERVICE_URLS",{}).items():
-            if key=="smtp_host": continue
-            if not isinstance(url,str) or not url.startswith(("https://","http://")): raise ValueError("URLs must use HTTP or HTTPS")
+        if "CRON_INTERVAL_SECONDS" in data and int(data["CRON_INTERVAL_SECONDS"]) < 60:
+            raise ValueError("Interval must be at least 60 seconds")
+        if "APPLY_LIMIT" in data and not 1 <= int(data["APPLY_LIMIT"]) <= 100:
+            raise ValueError("Apply limit must be 1 to 100")
+        if "MAX_JOB_AGE_DAYS" in data and not 1 <= int(data["MAX_JOB_AGE_DAYS"]) <= 30:
+            raise ValueError("Max job age must be 1 to 30 days")
+        if "MAX_PAGES_PER_FEED" in data and not 1 <= int(data["MAX_PAGES_PER_FEED"]) <= 50:
+            raise ValueError("Max pages per feed must be 1 to 50")
+        if "MAX_DISCOVERED_JOBS" in data and not 1 <= int(data["MAX_DISCOVERED_JOBS"]) <= 1000:
+            raise ValueError("Max discovered jobs must be 1 to 1000")
+        hard_cap = int(getattr(settings, "MAX_QUEUE_BACKLOG_LIMIT", 5000) or 5000)
+        if "MAX_QUEUE_BACKLOG" in data and not 1 <= int(data["MAX_QUEUE_BACKLOG"]) <= hard_cap:
+            raise ValueError(f"Max queue backlog must be 1 to {hard_cap}")
+        for key, url in data.get("SERVICE_URLS", {}).items():
+            if key == "smtp_host":
+                continue
+            if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                raise ValueError("URLs must use HTTP or HTTPS")
         update_env_file(data)
-    except (ValueError,TypeError) as exc: return JSONResponse({"detail":str(exc)},400)
-    return {"status":"success"}
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"detail": str(exc)}, 400)
+    return {"status": "success"}
 
 @app.post("/api/settings/credentials/{kind}")
 async def upload_integration_credentials(kind: str, file: UploadFile = File(...)):

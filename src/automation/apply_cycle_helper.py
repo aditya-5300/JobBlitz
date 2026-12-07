@@ -180,6 +180,7 @@ async def execute_leased_apply_cycle(
             source_workflow=source_workflow,
             payload=job,
             dry_run=dry_run,
+            allow_live_promotion=not dry_run,
         )
         if claim is None:
             logger.info(f"[{label} LEASE-SKIP] Job {jid} is currently leased or blocked.")
@@ -199,7 +200,15 @@ async def execute_leased_apply_cycle(
                 heartbeat_interval=60.0,
             )
             res_status = res.get("status", "applied")
-            if res_status in ("failed", "error"):
+            if res_status == "expired":
+                status = "expired"
+                new_retry = prev_retry
+                err_msg = res.get("message") or "Listing expired or unavailable"
+            elif res_status == "skipped":
+                status = "skipped"
+                new_retry = prev_retry
+                err_msg = res.get("message") or "Skipped"
+            elif res_status in ("failed", "error"):
                 status = "failed"
                 new_retry = prev_retry + 1
                 err_msg = res.get("message") or "Application failed"
@@ -223,6 +232,10 @@ async def execute_leased_apply_cycle(
                 entry["status"] = "uncertain"
                 entry["uncertain"] = True
                 q_status = "uncertain"
+            elif status == "expired":
+                q_status = "expired"
+            elif status == "skipped":
+                q_status = "skipped"
             else:
                 q_status = "completed" if status == "applied" else "failed"
 
