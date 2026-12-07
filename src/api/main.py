@@ -1172,7 +1172,8 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
 @app.post("/api/jobs/retry-failed")
 async def retry_failed_applications(req: Optional[RetryFailedRequest] = None):
     """Collect failed/error jobs and retry concurrently using SQLite job-level leases."""
-    dry_run = req.dry_run if (req and req.dry_run is not None) else False
+    # Default safely to dry_run=True when callers omit the execution mode.
+    dry_run = req.dry_run if (req and req.dry_run is not None) else True
     logger.info(f"API Route: POST /api/jobs/retry-failed | DryRun: {dry_run}")
     try:
         return await safe_playwright_exec(_execute_retry_failed_jobs, dry_run)

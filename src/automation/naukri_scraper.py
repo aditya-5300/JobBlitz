@@ -489,7 +489,9 @@ class NaukriJobScraper:
                 for idx, fs in enumerate(feed_states)
             }
             self.last_discovery_stats = {
-                "discovered": max(total_cards_seen, len(scraped_jobs)),
+                "discovered": len(scraped_jobs),
+                "raw_cards_inspected": total_cards_seen,
+                "unique_inspected": len(seen_job_ids),
                 "eligible": len(scraped_jobs),
                 "deferred_discovery": deferred_discovery,
                 "next_feed_cursor": next_feed_cursor,
@@ -608,8 +610,11 @@ class NaukriJobScraper:
             uid,
             {
                 "discovered": int(disc_stats.get("discovered", len(scraped_jobs)) or len(scraped_jobs)),
+                "raw_cards_inspected": int(disc_stats.get("raw_cards_inspected", 0) or 0),
+                "unique_inspected": int(disc_stats.get("unique_inspected", len(scraped_jobs)) or len(scraped_jobs)),
                 "eligible": len(unapplied_jobs),
                 "enqueued": enqueued_count,
+                "workflow": source_workflow,
                 "backlog_saturated": backlog_saturated,
                 "deferred_discovery": bool(disc_stats.get("deferred_discovery", False)),
                 "feed_cursor": int(disc_stats.get("next_feed_cursor", 0) or 0),

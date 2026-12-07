@@ -1290,10 +1290,38 @@ def get_queue_summary(uid: str) -> Dict[str, Any]:
         processing = sum(1 for r in q_rows if r.status == "leased")
         expired = sum(1 for r in q_rows if r.status == "expired")
 
-        confirmed_live = sum(1 for r in app_rows if _is_confirmed_live_record(r))
-        dry_run_count = sum(1 for r in app_rows if bool(r.dry_run) and not _is_confirmed_live_record(r))
-        uncertain = sum(1 for r in app_rows if (r.status or "").strip().lower() == "uncertain")
-        failed = sum(1 for r in app_rows if (r.status or "").strip().lower() == "failed")
+        def _is_uncertain(r: ApplicationRecord) -> bool:
+            return bool(r.uncertain) or ((r.status or "").strip().lower() == "uncertain")
+
+        def _is_already_applied_path(r: ApplicationRecord) -> bool:
+            return (r.path or "").strip().lower() == "already_applied"
+
+        confirmed_live = sum(
+            1
+            for r in app_rows
+            if _is_confirmed_live_record(r) and (not _is_uncertain(r)) and (not _is_already_applied_path(r))
+        )
+        already_applied_count = sum(
+            1
+            for r in app_rows
+            if (not _is_uncertain(r))
+            and (_is_already_applied_path(r) or (r.status or "").strip().lower() == "skipped")
+        )
+        dry_run_verified = sum(
+            1
+            for r in app_rows
+            if bool(r.dry_run)
+            and (not _is_uncertain(r))
+            and (not _is_already_applied_path(r))
+            and ((r.status or "").strip().lower() in ("applied", "submitted"))
+        )
+        dry_run_total = sum(1 for r in app_rows if bool(r.dry_run) and not _is_confirmed_live_record(r))
+        uncertain = sum(1 for r in app_rows if _is_uncertain(r))
+        failed = sum(
+            1
+            for r in app_rows
+            if (not _is_uncertain(r)) and ((r.status or "").strip().lower() in ("failed", "error"))
+        )
 
         discovery_state = {}
         if cron_rec and isinstance(cron_rec.latest_summary_json, dict):
@@ -1307,10 +1335,14 @@ def get_queue_summary(uid: str) -> Dict[str, Any]:
             "processing": processing,
             "expired": expired,
             "confirmed_live": confirmed_live,
-            "dry_run": dry_run_count,
+            "already_applied": already_applied_count,
+            "dry_run_verified": dry_run_verified,
+            "dry_run": dry_run_total,
             "failed": failed,
             "uncertain": uncertain,
             "discovered": int(discovery_state.get("discovered", 0) or 0),
+            "raw_cards_inspected": int(discovery_state.get("raw_cards_inspected", 0) or 0),
+            "unique_inspected": int(discovery_state.get("unique_inspected", 0) or 0),
             "eligible": int(discovery_state.get("eligible", 0) or 0),
             "backlog_saturated": bool(discovery_state.get("backlog_saturated", False)),
             "deferred_discovery": bool(discovery_state.get("deferred_discovery", False)),

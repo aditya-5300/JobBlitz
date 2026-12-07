@@ -409,6 +409,60 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertTrue(bulk["backlog_saturated"])
         self.assertEqual(summary["deferred"], 20)
 
+    def test_10_phase242_telemetry_counter_alignment_and_protection(self):
+        # 1. Real confirmed live submission
+        upsert_application(self.uid, "live_sub", {"job_id": "live_sub", "status": "applied", "dry_run": False, "path": "path_1_easy_apply"}, portal="naukri")
+        # 2. Preexisting already_applied record (must NOT inflate confirmed_live, but MUST still block duplicate apply)
+        upsert_application(self.uid, "pre_app", {"job_id": "pre_app", "status": "applied", "dry_run": False, "path": "already_applied"}, portal="naukri")
+        # 3. Dry-run verified + dry-run failed
+        upsert_application(self.uid, "dry_ok", {"job_id": "dry_ok", "status": "applied", "dry_run": True, "path": "path_1_easy_apply"}, portal="naukri")
+        upsert_application(self.uid, "dry_fail", {"job_id": "dry_fail", "status": "failed", "dry_run": True, "path": "path_1_easy_apply"}, portal="naukri")
+        # 4. Both uncertain forms (status='uncertain' AND status='failed' with uncertain=True)
+        upsert_application(self.uid, "unc_1", {"job_id": "unc_1", "status": "uncertain", "uncertain": True, "dry_run": True}, portal="naukri")
+        upsert_application(self.uid, "unc_2", {"job_id": "unc_2", "status": "failed", "uncertain": True, "dry_run": False}, portal="naukri")
+
+        s = get_queue_summary(self.uid)
+        self.assertEqual(s["confirmed_live"], 1)
+        self.assertEqual(s["already_applied"], 1)
+        self.assertEqual(s["dry_run_verified"], 1)
+        self.assertEqual(s["dry_run"], 3)  # dry_ok + dry_fail + unc_1
+        self.assertEqual(s["uncertain"], 2)
+        self.assertEqual(s["failed"], 1)  # dry_fail only (unc_2 is counted in uncertain)
+
+        # Deduplication protection for already_applied remains strictly enforced
+        blocked = enqueue_job(self.uid, "pre_app", dry_run=False)
+        self.assertFalse(blocked["enqueued"])
+        self.assertEqual(blocked["reason"], "already_applied_or_uncertain")
+
+    def test_11_phase242_ui_labels_action_center_and_discovery_cap(self):
+        html = (ROOT / "src" / "api" / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("syncScrapeTimeframeLabels", html)
+        self.assertIn('value="30d"', html)
+        self.assertIn("hero-stat-pending-sub", html)
+        self.assertIn("Dry-Run Verified", html)
+        self.assertIn("body: JSON.stringify({ dry_run: isDryRun })", html)
+
+        # Discovery telemetry distinguishes qualified cap from raw cards inspected
+        f1 = "https://www.naukri.com/genai-jobs-in-pune"
+        f1_q = apply_naukri_search_filters(f1, sort_by_date=True, job_age_days=30)
+        p1 = NaukriJobScraper._build_paginated_url(f1_q, 1)
+        cards = [
+            _FakeCard("Old Card", "A", "https://www.naukri.com/job-listings-100000000010", "45 Days Ago"),
+            _FakeCard("Fresh Card", "B", "https://www.naukri.com/job-listings-100000000011", "Today"),
+        ]
+        page = _FakePage({p1: cards})
+        scraper = NaukriJobScraper(headless=True)
+        with (
+            patch.object(scraper, "check_session_health", return_value={"healthy": True, "reason": "ok"}),
+            patch("src.automation.naukri_scraper.BrowserFactory", return_value=_FakeFactory(page)),
+            patch("src.automation.naukri_scraper.ProfileRepository.load", return_value={"experience": {"total_years": 5}, "preferences": {"target_locations": ["Pune"]}}),
+            patch("src.automation.naukri_scraper.asyncio.sleep", return_value=None),
+        ):
+            jobs = asyncio.run(scraper.scrape_recent_jobs(search_urls=[f1], max_age_days=30, max_results=1))
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(scraper.last_discovery_stats["discovered"], 1)
+        self.assertEqual(scraper.last_discovery_stats["raw_cards_inspected"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

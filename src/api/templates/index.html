@@ -641,7 +641,7 @@
                                 <i class="fa-solid fa-clipboard-question text-teal-400 text-xs"></i>
                             </div>
                             <div id="hero-stat-pending" class="text-2xl font-black text-emerald-400 mt-1">0 Paused</div>
-                            <div class="text-[10px] text-slate-500 mt-0.5">100% Ready (Zero blocked)</div>
+                            <div id="hero-stat-pending-sub" class="text-[10px] text-slate-500 mt-0.5">100% Ready (Zero blocked)</div>
                         </div>
                         <div class="p-3.5 rounded-xl bg-slate-950/80 border border-indigo-500/30">
                             <div class="text-[11px] text-indigo-400 font-medium flex items-center justify-between">
@@ -734,11 +734,11 @@
                                 <i class="fa-solid fa-radar text-emerald-400 animate-pulse"></i>
                                 <span>Autonomous Scraper & Batch Apply</span>
                             </h3>
-                            <p class="text-xs text-slate-400">Scrapes Naukri for GenAI/LLM developer roles posted within the last 20 days and applies automatically.</p>
+                            <p id="scrape-panel-desc" class="text-xs text-slate-400">Scrapes Naukri for roles posted within the last 30 days and applies automatically.</p>
                         </div>
                         <div class="flex items-center space-x-2 text-xs">
-                            <span class="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-semibold font-mono">
-                                Timeframe: &le; 20 Days
+                            <span id="scrape-timeframe-pill" class="px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-semibold font-mono">
+                                Timeframe: &le; 30 Days
                             </span>
                             <span class="px-2.5 py-1 rounded-full bg-blue-500/10 border border-blue-500/30 text-blue-400 font-semibold">
                                 Multi-Portal: Naukri · Cutshort · Indeed · Wellfound · Hirist
@@ -781,7 +781,7 @@
                         </div>
                         <div>
                             <label class="block text-slate-400 mb-1">Timeframe Filter</label>
-                            <select id="scrape-max-age" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-mono text-slate-200">
+                            <select id="scrape-max-age" onchange="syncScrapeTimeframeLabels()" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-mono text-slate-200">
                                 <option value="30" selected>Last 30 Days (&le; 30d)</option>
                                 <option value="20">Last 20 Days (&le; 20d)</option>
                                 <option value="14">Last 14 Days (&le; 14d)</option>
@@ -842,7 +842,7 @@
                     <div class="flex flex-col sm:flex-row items-center gap-3 pt-2">
                         <button id="btn-run-scrape-apply" onclick="runAutonomousScrapeAndApply()" class="flex-1 w-full py-3 bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 rounded-xl font-semibold text-sm transition flex items-center justify-center space-x-2 text-white shadow-lg shadow-emerald-600/25">
                             <i class="fa-solid fa-bolt"></i>
-                            <span>Launch Autonomous Multi-Portal Scraper & Auto-Apply (&le; 20d)</span>
+                            <span id="scrape-launch-btn-text">Launch Autonomous Multi-Portal Scraper & Auto-Apply (&le; 30d)</span>
                         </button>
                         <button type="button" onclick="loadAppliedJobsHistory()" class="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-medium flex items-center space-x-1.5 transition">
                             <i class="fa-solid fa-arrows-rotate"></i>
@@ -933,7 +933,7 @@
                         <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Processing</span><span id="q-stat-processing" class="font-mono font-bold text-amber-300">0</span></div>
                         <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Expired</span><span id="q-stat-expired" class="font-mono font-bold text-slate-400">0</span></div>
                         <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Confirmed Live</span><span id="q-stat-confirmed-live" class="font-mono font-bold text-emerald-400">0</span></div>
-                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Dry-Run</span><span id="q-stat-dry-run" class="font-mono font-bold text-cyan-400">0</span></div>
+                        <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Dry-Run Verified</span><span id="q-stat-dry-run" class="font-mono font-bold text-cyan-400">0</span><span id="q-stat-dry-run-total" class="text-[9px] text-slate-500 ml-1"></span></div>
                         <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Failed</span><span id="q-stat-failed" class="font-mono font-bold text-rose-400">0</span></div>
                         <div class="px-2 py-1 rounded bg-slate-900/70"><span class="text-slate-500 block text-[9px] uppercase">Uncertain</span><span id="q-stat-uncertain" class="font-mono font-bold text-orange-400">0</span></div>
                     </div>
@@ -1038,6 +1038,7 @@
                                 <option value="today">Today (&le; 24h)</option>
                                 <option value="7d">Last 7 Days</option>
                                 <option value="20d">Last 20 Days</option>
+                                <option value="30d">Last 30 Days</option>
                             </select>
                             <button type="button" onclick="resetLedgerFilters()" class="p-1.5 px-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 text-xs shrink-0" title="Reset all filters">
                                 <i class="fa-solid fa-rotate-left"></i>
@@ -2915,9 +2916,20 @@
             } catch (err) {
                 alert(`Error executing autonomous auto-apply: ${err}`);
             } finally {
-                btn.innerHTML = '<i class="fa-solid fa-bolt"></i><span>Launch Autonomous Multi-Portal Scraper & Auto-Apply (&le; 20d)</span>';
+                const days = parseInt(document.getElementById('scrape-max-age')?.value, 10) || 30;
+                btn.innerHTML = `<i class="fa-solid fa-bolt"></i><span id="scrape-launch-btn-text">Launch Autonomous Multi-Portal Scraper & Auto-Apply (&le; ${days}d)</span>`;
                 btn.disabled = false;
             }
+        }
+
+        function syncScrapeTimeframeLabels() {
+            const days = parseInt(document.getElementById('scrape-max-age')?.value, 10) || 30;
+            const desc = document.getElementById('scrape-panel-desc');
+            if (desc) desc.innerText = `Scrapes Naukri for roles posted within the last ${days} days and applies automatically.`;
+            const pill = document.getElementById('scrape-timeframe-pill');
+            if (pill) pill.innerHTML = `Timeframe: &le; ${days} Days`;
+            const btnText = document.getElementById('scrape-launch-btn-text');
+            if (btnText) btnText.innerHTML = `Launch Autonomous Multi-Portal Scraper & Auto-Apply (&le; ${days}d)`;
         }
 
         window.appliedJobsCache = [];
@@ -3070,7 +3082,8 @@
                     'q-stat-processing': s.processing ?? 0,
                     'q-stat-expired': s.expired ?? 0,
                     'q-stat-confirmed-live': s.confirmed_live ?? 0,
-                    'q-stat-dry-run': s.dry_run ?? 0,
+                    'q-stat-dry-run': s.dry_run_verified ?? s.dry_run ?? 0,
+                    'q-stat-dry-run-total': (s.dry_run != null && s.dry_run !== s.dry_run_verified) ? `(${s.dry_run} total)` : '',
                     'q-stat-failed': s.failed ?? 0,
                     'q-stat-uncertain': s.uncertain ?? 0,
                 };
@@ -3150,6 +3163,7 @@
                     if (timeframeFilter === 'today' && diffHours > 24) return false;
                     if (timeframeFilter === '7d' && diffHours > (7 * 24)) return false;
                     if (timeframeFilter === '20d' && diffHours > (20 * 24)) return false;
+                    if (timeframeFilter === '30d' && diffHours > (30 * 24)) return false;
                 }
 
                 // Search input (Company, Title, Job ID, Location, Message)
@@ -3578,6 +3592,11 @@
                     document.getElementById('hero-stat-pending').innerText = pendingCount > 0 ? `${pendingCount} Paused` : "0 Paused (100% Ready)";
                     document.getElementById('hero-stat-pending').className = pendingCount > 0 ? "text-2xl font-black text-amber-400 mt-1" : "text-2xl font-black text-emerald-400 mt-1";
                 }
+                const pendingSub = document.getElementById('hero-stat-pending-sub');
+                if (pendingSub) {
+                    pendingSub.innerText = pendingCount > 0 ? `Needs review (${pendingCount} blocked)` : "100% Ready (Zero blocked)";
+                    pendingSub.className = pendingCount > 0 ? "text-[10px] text-amber-300/80 mt-0.5" : "text-[10px] text-slate-500 mt-0.5";
+                }
                 if (document.getElementById('chip-count-pending')) {
                     document.getElementById('chip-count-pending').innerText = pendingCount;
                 }
@@ -3710,6 +3729,7 @@
                 return;
             }
 
+            const isDryRun = (document.getElementById('scrape-exec-mode')?.value || 'dry_run') !== 'submit';
             try {
                 const res = await fetch('/api/naukri/resolve-question', {
                     method: 'POST',
@@ -3718,7 +3738,7 @@
                         job_id: jobId,
                         question: question,
                         answer: answer,
-                        dry_run: true
+                        dry_run: isDryRun
                     })
                 });
                 const data = await res.json();
@@ -3911,8 +3931,13 @@
             const btn = event?.currentTarget;
             const origHTML = btn ? btn.innerHTML : '';
             if (btn) { btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-rose-400"></i><span>Retrying...</span>'; btn.disabled = true; }
+            const isDryRun = (document.getElementById('scrape-exec-mode')?.value || 'dry_run') !== 'submit';
             try {
-                const res = await fetch('/api/jobs/retry-failed', { method: 'POST' });
+                const res = await fetch('/api/jobs/retry-failed', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ dry_run: isDryRun })
+                });
                 const data = await res.json();
                 if (data.status === 'success') {
                     alert(`✅ Retry queued: ${data.message}`);
