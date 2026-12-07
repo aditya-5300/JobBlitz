@@ -138,20 +138,9 @@ class WellfoundJobScraper:
         self.headless = headless
 
     def load_ledger(self) -> Dict[str, Any]:
-        data = {}
-        if self.LEDGER_FILE.exists():
-            try:
-                with open(self.LEDGER_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
-        if not data and self.BACKUP_LEDGER_FILE.exists():
-            try:
-                with open(self.BACKUP_LEDGER_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                pass
-        return data
+        from src.core.db.store import load_applications
+        from src.core.user_context import user_id
+        return load_applications(user_id(), portal="wellfound")
 
     def save_ledger(self, ledger: Dict[str, Any]) -> None:
         merged = update_json_atomic(self.LEDGER_FILE, lambda current: {**current, **ledger})
@@ -161,19 +150,15 @@ class WellfoundJobScraper:
             pass
 
     def record_ledger_entry(self, job_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
-        """Transactionally record a single job entry without overwriting concurrent deletions."""
-        def _mutator(current: Dict[str, Any]) -> Dict[str, Any]:
-            existing = current.get(job_id, {})
-            if existing.get("status") in ("applied", "submitted", "uncertain") or existing.get("uncertain"):
-                if entry.get("status") != "applied":
-                    return current
-            return {**current, job_id: entry}
-        merged = update_json_atomic(self.LEDGER_FILE, _mutator)
-        try:
-            write_json_atomic(self.BACKUP_LEDGER_FILE, merged)
-        except Exception:
-            pass
-        return merged
+        """Transactionally record a single job entry in SQLite and export non-authoritative JSON mirror."""
+        from src.automation.apply_cycle_helper import mirror_ledger_entry_best_effort
+        from src.core.db.store import load_applications, upsert_application
+        from src.core.user_context import user_id
+
+        uid = user_id()
+        upsert_application(uid, job_id, entry, portal="wellfound")
+        mirror_ledger_entry_best_effort(self.LEDGER_FILE, job_id, entry)
+        return load_applications(uid, portal="wellfound")
 
     async def run_autonomous_apply_cycle(
         self,
@@ -182,8 +167,11 @@ class WellfoundJobScraper:
         dry_run: bool = True,
         target_location: str = "",
         excluded_companies: Optional[List[str]] = None,
+        source_workflow: str = "batch_apply",
         **kwargs,
     ) -> Dict[str, Any]:
+        from src.automation.apply_cycle_helper import execute_leased_apply_cycle, filter_unapplied_jobs
+
         repo = ProfileRepository()
         if excluded_companies is None:
             excluded_companies = repo.get_excluded_companies()
@@ -195,94 +183,37 @@ class WellfoundJobScraper:
             logger.error(f"[Wellfound] Scrape failed: {e}")
             return {"status": "error", "source": "wellfound", "message": str(e), "jobs_scraped": 0, "jobs_targeted": 0, "applications_executed": []}
 
-        unapplied = []
-        excluded_skipped_count = 0
-        already_applied_count = 0
-
-        for j in scraped:
-            jid = j["job_id"]
-            if jid in ledger:
-                entry = ledger[jid]
-                s = entry.get("status", "")
-                if s in ("applied", "submitted", "uncertain") or entry.get("uncertain"):
-                    already_applied_count += 1
-                    continue
-                if s in ("failed", "error"):
-                    retry_count = entry.get("retry_count", 0)
-                    if retry_count >= 3:
-                        already_applied_count += 1
-                        continue
-                    j["retry_count"] = retry_count
-                else:
-                    already_applied_count += 1
-                    continue
-
-            if excluded_companies and ProfileRepository.is_company_excluded(j.get("company", ""), excluded_companies):
-                excluded_skipped_count += 1
-                logger.info(f"[Wellfound EXCLUDED] Skipping '{j.get('title')}' @ '{j.get('company')}'")
-                continue
-
-            unapplied.append(j)
-
+        unapplied, already_applied_count, excluded_skipped_count = filter_unapplied_jobs(
+            scraped,
+            ledger,
+            dry_run=dry_run,
+            excluded_companies=excluded_companies,
+            portal_label="Wellfound",
+        )
         apply_queue = unapplied[:max_jobs_to_apply]
         logger.info(f"[Wellfound] Scraped={len(scraped)}, Unapplied={len(unapplied)}, Queue={len(apply_queue)}, Excluded={excluded_skipped_count}")
 
         apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run)
-        applied_results = []
-        applied_this_run: set = set()
 
-        for idx, job in enumerate(apply_queue):
-            if job["job_id"] in applied_this_run:
-                continue
-            applied_this_run.add(job["job_id"])
-            prev_retry_count = ledger.get(job["job_id"], {}).get("retry_count", job.get("retry_count", 0))
-            logger.info(f"[Wellfound {idx+1}/{len(apply_queue)}] Applying: {job['title']} @ {job['company']}")
-            try:
-                result = await apply_engine.apply_to_job(
-                    job_url=job["url"], location=target_location, dry_run=dry_run,
-                )
-                res_status = result.get("status", "applied")
-                if res_status in ["failed", "error"]:
-                    status = "failed"
-                    new_retry = prev_retry_count + 1
-                    err_msg = result.get("message") or "Application failed"
-                else:
-                    status = "applied"
-                    new_retry = prev_retry_count
-                    err_msg = None
+        async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
+            return await apply_engine.apply_to_job(
+                job_url=job["url"],
+                location=target_location,
+                dry_run=dry_run,
+            )
 
-                entry = {
-                    **job,
-                    "applied_at": datetime.now().isoformat(),
-                    "path": result.get("path", "path_3_external_ats"),
-                    "status": status,
-                    "retry_count": new_retry,
-                    "error_message": err_msg,
-                    "dry_run": dry_run,
-                    "proof_screenshot": result.get("proof_screenshot"),
-                    "message": result.get("message"),
-                }
-                if result.get("uncertain") or res_status == "uncertain":
-                    entry["uncertain"] = True
-                ledger = self.record_ledger_entry(job["job_id"], entry)
-                applied_results.append({"job": job, "result": result})
-                if idx < len(apply_queue) - 1:
-                    await asyncio.sleep(5)
-            except Exception as e:
-                logger.error(f"[Wellfound] Error on {job['title']}: {e}")
-                err_entry = {
-                    **job,
-                    "applied_at": datetime.now().isoformat(),
-                    "path": "error",
-                    "status": "failed",
-                    "retry_count": prev_retry_count + 1,
-                    "error_message": str(e),
-                    "dry_run": dry_run,
-                    "proof_screenshot": None,
-                    "message": str(e),
-                }
-                ledger = self.record_ledger_entry(job["job_id"], err_entry)
-                applied_results.append({"job": job, "result": {"status": "failed", "message": str(e)}})
+        applied_results, _ = await execute_leased_apply_cycle(
+            apply_queue=apply_queue,
+            ledger=ledger,
+            portal="wellfound",
+            source_workflow=source_workflow,
+            dry_run=dry_run,
+            excluded_companies=excluded_companies,
+            apply_fn=_apply_one,
+            record_fn=self.record_ledger_entry,
+            delay_seconds=5.0,
+            portal_label="Wellfound",
+        )
 
         return {
             "status": "cycle_completed",

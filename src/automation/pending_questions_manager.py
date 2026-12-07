@@ -1,5 +1,7 @@
 from src.core.user_context import UserPath
+import asyncio
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -7,6 +9,42 @@ from typing import Any, Dict, List, Optional
 from config.settings import settings
 from src.core.logger import logger
 from src.core.profile_repository import ProfileRepository
+
+
+_NON_ANSWERABLE_PATTERNS = (
+    re.compile(r"\bcaptcha\b", re.IGNORECASE),
+    re.compile(r"\brecaptcha\b", re.IGNORECASE),
+    re.compile(r"\bhcaptcha\b", re.IGNORECASE),
+    re.compile(r"\bturnstile\b", re.IGNORECASE),
+    re.compile(r"\bsecurity\s+code\b", re.IGNORECASE),
+    re.compile(r"\bverification\s+code\b", re.IGNORECASE),
+    re.compile(r"\benter\s+(?:the\s+)?(?:code|characters|captcha|otp)\b", re.IGNORECASE),
+    re.compile(r"\btype\s+(?:the\s+)?(?:characters|code)\b", re.IGNORECASE),
+    re.compile(r"\bhuman\s+verification\b", re.IGNORECASE),
+    re.compile(r"\bi\s+am\s+not\s+a\s+robot\b", re.IGNORECASE),
+    re.compile(r"\bare\s+you\s+(?:a\s+)?(?:human|robot)\b", re.IGNORECASE),
+    re.compile(r"\bone[- ]time\s+password\b", re.IGNORECASE),
+    re.compile(r"\botp\b", re.IGNORECASE),
+)
+
+_NON_ANSWERABLE_EXACT = frozenset({
+    "keywords",
+    "keyword",
+    "search",
+    "search jobs",
+    "search by",
+})
+
+
+def is_non_answerable_question(question: Optional[str]) -> bool:
+    """Return True for anti-bot challenges (CAPTCHA/OTP) and search chrome that should never be queued."""
+    text = (question or "").strip()
+    if not text:
+        return True
+    normalized = re.sub(r"[\s:*?]+$", "", text.lower()).strip()
+    if normalized in _NON_ANSWERABLE_EXACT:
+        return True
+    return any(pattern.search(text) for pattern in _NON_ANSWERABLE_PATTERNS)
 
 
 class PendingQuestionsManager:
@@ -26,13 +64,32 @@ class PendingQuestionsManager:
             write_json_atomic(self.FILE_PATH, {}, indent=2)
 
     def load_pending(self) -> Dict[str, Dict[str, Any]]:
-        from src.core.json_store import read_json
-        data = read_json(self.FILE_PATH, default={})
-        return data if isinstance(data, dict) else {}
+        from src.core.db.store import load_pending_questions
+        from src.core.user_context import user_id
+        raw = load_pending_questions(user_id())
+        return {
+            jid: entry
+            for jid, entry in (raw or {}).items()
+            if isinstance(entry, dict) and not is_non_answerable_question(entry.get("question"))
+        }
+
+    def _sync_mirror_from_sqlite(self, uid: str) -> None:
+        """Best-effort non-authoritative JSON mirror synced strictly from SQLite."""
+        try:
+            from src.core.db.store import load_pending_questions
+            from src.core.json_store import write_json_atomic
+            write_json_atomic(self.FILE_PATH, load_pending_questions(uid), indent=2)
+        except Exception as exc:
+            logger.debug(f"Non-authoritative pending_questions.json mirror sync skipped: {exc}")
 
     def save_pending(self, data: Dict[str, Dict[str, Any]]) -> None:
-        from src.core.json_store import write_json_atomic
-        write_json_atomic(self.FILE_PATH, data, indent=2)
+        from src.core.db.store import upsert_pending_question
+        from src.core.user_context import user_id
+        uid = user_id()
+        for jid, entry in (data or {}).items():
+            if isinstance(entry, dict):
+                upsert_pending_question(uid, str(jid), entry)
+        self._sync_mirror_from_sqlite(uid)
 
     def add_pending_question(
         self,
@@ -46,7 +103,18 @@ class PendingQuestionsManager:
         proof_screenshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Record an unanswered screening question requiring candidate input."""
-        from src.core.json_store import update_json_atomic
+        if is_non_answerable_question(question):
+            logger.info(
+                f"Ignoring non-answerable prompt for [{title} @ {company}]: '{question}'"
+            )
+            return {
+                "job_id": job_id,
+                "question": question,
+                "status": "ignored_non_answerable",
+            }
+        from src.core.db.store import load_pending_questions, upsert_pending_question
+        from src.core.user_context import user_id
+        uid = user_id()
         entry = {
             "job_id": job_id,
             "title": title,
@@ -60,7 +128,10 @@ class PendingQuestionsManager:
             "status": "pending_candidate_answer",
             "detected_at": datetime.now().isoformat(),
         }
-        update_json_atomic(self.FILE_PATH, lambda d: {**d, job_id: entry}, default={})
+        upsert_pending_question(uid, job_id, entry)
+        self._sync_mirror_from_sqlite(uid)
+        if job_id not in load_pending_questions(uid):
+            return {"job_id": job_id, "question": question, "status": "ignored_already_applied"}
         logger.info(
             f"Logged unanswered screening question for [{title} @ {company}]: '{question}' (Choices: {choices})"
         )
@@ -68,15 +139,14 @@ class PendingQuestionsManager:
 
     def remove_pending(self, job_id: str) -> bool:
         """Remove a question from pending once answered."""
-        from src.core.json_store import get_path_lock, read_json, write_json_atomic
-        with get_path_lock(self.FILE_PATH):
-            pending = read_json(self.FILE_PATH, default={})
-            if isinstance(pending, dict) and job_id in pending:
-                del pending[job_id]
-                write_json_atomic(self.FILE_PATH, pending, indent=2)
-                logger.info(f"Removed job [{job_id}] from pending questions queue.")
-                return True
-        return False
+        from src.core.db.store import delete_pending_question
+        from src.core.user_context import user_id
+        uid = user_id()
+        removed_db = delete_pending_question(uid, job_id)
+        self._sync_mirror_from_sqlite(uid)
+        if removed_db:
+            logger.info(f"Removed job [{job_id}] from pending questions queue.")
+        return removed_db
 
     async def resolve_and_reapply(
         self,
@@ -110,6 +180,30 @@ class PendingQuestionsManager:
         if not job_url:
             return {"status": "error", "message": f"Job URL not found for ID: {job_id}"}
 
+        import uuid as _uuid
+        from src.core.db.store import claim_specific_job, classify_job_block_status, complete_job_lease
+        from src.core.user_context import user_id as _user_id
+        uid = _user_id()
+        worker_id = f"resolve_question:{_uuid.uuid4().hex[:8]}"
+        claim = claim_specific_job(
+            uid,
+            job_id,
+            worker_id=worker_id,
+            lease_seconds=300,
+            portal="naukri",
+            source_workflow="resolve_question",
+            payload={**job_info, "job_id": job_id, "url": job_url, "location": job_location},
+            dry_run=dry_run,
+        )
+        if claim is None:
+            block_status, block_message = classify_job_block_status(uid, job_id, dry_run=dry_run)
+            if block_status == "already_applied":
+                self.remove_pending(job_id)
+            return {
+                "status": block_status,
+                "message": block_message,
+            }
+
         # Execute re-application via Windows-safe Proactor loop
         async def _reapply_job(target_url: str, target_loc: str, is_dry: bool):
             apply_engine = NaukriAutoApplyEngine(headless=True, dry_run=is_dry)
@@ -119,10 +213,35 @@ class PendingQuestionsManager:
                 dry_run=is_dry,
             )
 
-        app_res = await safe_playwright_exec(_reapply_job, job_url, job_location, dry_run)
+        from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
 
-        # Update ledger
-        ledger[job_id] = {
+        try:
+            app_res = await run_with_lease_heartbeat(
+                uid=uid,
+                queue_id=claim["queue_id"],
+                worker_id=worker_id,
+                coro=safe_playwright_exec(_reapply_job, job_url, job_location, dry_run),
+                lease_seconds=300,
+                heartbeat_interval=60.0,
+            )
+        except LeaseLostError as exc:
+            return {"status": "uncertain", "message": str(exc)}
+        except asyncio.CancelledError:
+            complete_job_lease(
+                uid,
+                claim["queue_id"],
+                worker_id,
+                "uncertain",
+                error_message="Re-apply cancelled mid-flight; status uncertain until reconciled.",
+            )
+            raise
+        except Exception as exc:
+            complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
+            raise
+
+        # Update ledger transactionally
+        res_status = app_res.get("status", "applied")
+        entry = {
             "job_id": job_id,
             "title": job_info.get("title") or ledger.get(job_id, {}).get("title", "GenAI Position"),
             "company": job_info.get("company") or ledger.get(job_id, {}).get("company", "Target Company"),
@@ -130,15 +249,29 @@ class PendingQuestionsManager:
             "location": job_location,
             "applied_at": datetime.now().isoformat(),
             "path": app_res.get("path", "path_2_in_app_questionnaire"),
-            "status": app_res.get("status", "applied"),
+            "status": res_status,
             "dry_run": dry_run,
             "proof_screenshot": app_res.get("proof_screenshot"),
             "message": app_res.get("message"),
         }
-        scraper.save_applied_ledger(ledger)
+        if app_res.get("uncertain") or res_status == "uncertain":
+            entry["status"] = "uncertain"
+            entry["uncertain"] = True
+            q_status = "uncertain"
+        else:
+            q_status = "completed" if res_status in ["applied", "applied_successfully", "dry_run_verified"] else "failed"
+        complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=app_res.get("message"))
+        scraper._record_ledger_entry(job_id, entry)
 
-        # If successfully applied or completed, remove from pending
-        if app_res.get("status") in ["applied", "applied_successfully", "dry_run_verified"]:
+        # Remove from pending only when confirmed applied or listing has no active Apply button
+        msg_lower = str(app_res.get("message") or "").lower()
+        no_longer_actionable = (
+            "could not identify an active apply button" in msg_lower
+            or "already applied" in msg_lower
+            or "already submitted" in msg_lower
+        )
+        is_uncertain = bool(app_res.get("uncertain") or res_status == "uncertain")
+        if (not is_uncertain and res_status in ["applied", "applied_successfully", "dry_run_verified"]) or no_longer_actionable:
             self.remove_pending(job_id)
 
         return {

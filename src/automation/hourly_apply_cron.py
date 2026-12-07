@@ -18,7 +18,7 @@ from src.automation.browser_factory import safe_playwright_exec
 from src.automation.naukri_scraper import NaukriJobScraper
 
 
-async def _execute_scraper_cycle(dry_run: bool, portals: list = None) -> Dict[str, Any]:
+async def _execute_scraper_cycle(dry_run: bool, portals: list = None, source_workflow: str = "autopilot") -> Dict[str, Any]:
     """Execute autonomous apply cycle within dedicated Proactor event loop on Windows.
     Supports multi-portal aggregation: naukri (default), cutshort, indeed, wellfound."""
     if portals is None:
@@ -37,19 +37,29 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None) -> Dict[st
             max_age_days=settings.MAX_JOB_AGE_DAYS,
             dry_run=dry_run,
             target_location=next(iter(ProfileRepository().load().get("preferences", {}).get("target_locations", [])), ""),
+            source_workflow=source_workflow,
         )
         all_results["naukri"] = result
         total_scraped += result.get("jobs_scraped", 0)
         total_applied += result.get("jobs_targeted", 0)
         all_executions.extend(result.get("applications_executed", []))
 
+    # Secondary portals (Cutshort, Indeed, Wellfound, Hirist) live automation is ON HOLD for Naukri-only release
+    for sec_portal in ("cutshort", "indeed", "wellfound", "hirist"):
+        if sec_portal in portals and not dry_run:
+            logger.warning(f"[CRON] Skipping secondary portal '{sec_portal}' in Live Mode (ON HOLD).")
+            all_results[sec_portal] = {
+                "status": "disabled_on_hold",
+                "message": f"Secondary portal live automation for '{sec_portal}' is currently ON HOLD.",
+            }
+
     # Cutshort
-    if "cutshort" in portals:
+    if "cutshort" in portals and dry_run:
         try:
             from src.automation.cutshort_scraper import CutshortJobScraper
             cs_scraper = CutshortJobScraper(headless=True)
             cs_result = await cs_scraper.run_autonomous_apply_cycle(
-                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run
+                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run, source_workflow=source_workflow
             )
             all_results["cutshort"] = cs_result
             total_scraped += cs_result.get("jobs_scraped", 0)
@@ -60,12 +70,12 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None) -> Dict[st
             all_results["cutshort"] = {"status": "error", "message": str(e)}
 
     # Indeed
-    if "indeed" in portals:
+    if "indeed" in portals and dry_run:
         try:
             from src.automation.indeed_scraper import IndeedJobScraper
             indeed_scraper = IndeedJobScraper(headless=True)
             indeed_result = await indeed_scraper.run_autonomous_apply_cycle(
-                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run
+                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run, source_workflow=source_workflow
             )
             all_results["indeed"] = indeed_result
             total_scraped += indeed_result.get("jobs_scraped", 0)
@@ -76,12 +86,12 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None) -> Dict[st
             all_results["indeed"] = {"status": "error", "message": str(e)}
 
     # Wellfound
-    if "wellfound" in portals:
+    if "wellfound" in portals and dry_run:
         try:
             from src.automation.wellfound_scraper import WellfoundJobScraper
             wf_scraper = WellfoundJobScraper(headless=True)
             wf_result = await wf_scraper.run_autonomous_apply_cycle(
-                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run
+                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run, source_workflow=source_workflow
             )
             all_results["wellfound"] = wf_result
             total_scraped += wf_result.get("jobs_scraped", 0)
@@ -92,12 +102,12 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None) -> Dict[st
             all_results["wellfound"] = {"status": "error", "message": str(e)}
 
     # Hirist
-    if "hirist" in portals:
+    if "hirist" in portals and dry_run:
         try:
             from src.automation.hirist_scraper import HiristJobScraper
             hirist_scraper = HiristJobScraper(headless=True)
             hirist_result = await hirist_scraper.run_autonomous_apply_cycle(
-                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run
+                max_jobs_to_apply=settings.APPLY_LIMIT, dry_run=dry_run, source_workflow=source_workflow
             )
             all_results["hirist"] = hirist_result
             total_scraped += hirist_result.get("jobs_scraped", 0)
@@ -138,7 +148,7 @@ class HourlyApplyCron:
         self.last_run: Optional[str] = None
         self.next_run: Optional[str] = None
         self.total_cycles: int = 0
-        self.active_portals: List[str] = list(self.SUPPORTED_PORTALS)
+        self.active_portals: List[str] = ["naukri"]
         # Explicit UI-provided dry_run override; falls back to settings.CRON_DRY_RUN when None
         self.dry_run: Optional[bool] = None
         self._load_history()
@@ -149,18 +159,43 @@ class HourlyApplyCron:
         self.active_portals = valid or ["naukri"]
 
     def _load_history(self) -> None:
-        from src.core.json_store import read_json
-        if self.CRON_FILE.exists():
-            data = read_json(self.CRON_FILE, default={})
-            if isinstance(data, dict):
-                self.last_run = data.get("last_run")
-                self.total_cycles = data.get("total_cycles", 0)
-                if "active_portals" in data and isinstance(data["active_portals"], list):
-                    self.active_portals = data["active_portals"]
+        from src.core.db.store import load_cron_state
+        from src.core.user_context import user_id
+        data = load_cron_state(user_id())
+        if isinstance(data, dict):
+            self.last_run = data.get("last_run")
+            self.next_run = data.get("next_run")
+            self.total_cycles = data.get("total_cycles", 0)
+            if "active_portals" in data and isinstance(data["active_portals"], list):
+                self.active_portals = data["active_portals"]
+            if "dry_run" in data and data["dry_run"] is not None:
+                self.dry_run = data["dry_run"]
 
-    def _save_history(self, cycle_summary: Dict[str, Any]) -> None:
+    def _compute_initial_delay_seconds(self) -> float:
+        """Return remaining cooldown seconds until next_run, or 0.0 if due/missed."""
+        now = datetime.now()
+        target_dt: Optional[datetime] = None
+        if self.next_run:
+            try:
+                target_dt = datetime.fromisoformat(self.next_run)
+            except Exception:
+                target_dt = None
+        if target_dt is None and self.last_run:
+            try:
+                target_dt = datetime.fromisoformat(self.last_run) + timedelta(seconds=self.DEFAULT_INTERVAL_SECONDS)
+            except Exception:
+                target_dt = None
+        if target_dt is not None and target_dt > now:
+            return max(0.0, (target_dt - now).total_seconds())
+        return 0.0
+
+    def _save_history(self, cycle_summary: Optional[Dict[str, Any]] = None) -> None:
+        from src.core.db.store import save_cron_state
         from src.core.json_store import write_json_atomic
+        from src.core.user_context import user_id
         history = {
+            "is_running": self.is_running,
+            "dry_run": self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN,
             "last_run": self.last_run,
             "next_run": self.next_run,
             "total_cycles": self.total_cycles,
@@ -168,6 +203,7 @@ class HourlyApplyCron:
             "latest_summary": cycle_summary,
             "updated_at": datetime.now().isoformat(),
         }
+        save_cron_state(user_id(), history)
         write_json_atomic(self.CRON_FILE, history, indent=2)
 
     def start(self, portals: Optional[List[str]] = None, dry_run: Optional[bool] = None) -> Dict[str, Any]:
@@ -189,6 +225,7 @@ class HourlyApplyCron:
             }
 
         self.is_running = True
+        self._save_history()
         self._task = asyncio.create_task(self._cron_loop())
         logger.info(f"Hourly Autonomous Apply Cron started across {self.active_portals}. Recipient: {self.recipient_email}")
         return {
@@ -201,6 +238,7 @@ class HourlyApplyCron:
     def stop(self) -> Dict[str, Any]:
         """Stop the background cron loop."""
         self.is_running = False
+        self._save_history()
         if self._task and not self._task.done():
             self._task.cancel()
         logger.info("Hourly Autonomous Apply Cron stopped.")
@@ -220,7 +258,16 @@ class HourlyApplyCron:
         }
 
     async def _cron_loop(self) -> None:
-        """Loop running every hour."""
+        """Loop running every hour, honoring persisted next_run cooldown on restart."""
+        initial_delay = self._compute_initial_delay_seconds()
+        if initial_delay > 0:
+            logger.info(f"[CRON] Cooldown active on startup; waiting {initial_delay:.1f}s until {self.next_run}.")
+            try:
+                await asyncio.sleep(initial_delay)
+            except asyncio.CancelledError:
+                logger.info("[CRON] Hourly cron loop cancelled during startup cooldown.")
+                return
+
         while self.is_running:
             try:
                 from config.settings import load_user_settings
@@ -234,18 +281,12 @@ class HourlyApplyCron:
                 self.total_cycles += 1
 
                 effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
-                from src.core.locks import try_user_execution
-                with try_user_execution(user_id(), "apply_pipeline") as acquired:
-                    if not acquired:
-                        logger.warning("[CRON] Skipping scheduled cycle: another apply/retry execution is active for this user.")
-                        summary = {"status": "skipped_busy", "message": "Skipped due to active execution."}
-                    else:
-                        logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
-                        summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
-                        self._save_history(summary)
+                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
+                summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
+                self._save_history(summary)
 
-                        # Send email report
-                        await self._send_email_report(summary)
+                # Send email report
+                await self._send_email_report(summary)
 
             except asyncio.CancelledError:
                 logger.info("[CRON] Hourly cron loop cancelled.")
@@ -260,7 +301,7 @@ class HourlyApplyCron:
         """Execute one autonomous apply cycle across multi-portal feeds safely with Proactor loop."""
         if portals is None:
             portals = ["naukri"]
-        return await safe_playwright_exec(_execute_scraper_cycle, dry_run, portals)
+        return await safe_playwright_exec(_execute_scraper_cycle, dry_run, portals, "autopilot")
 
     async def _send_email_report(self, cycle_data: Dict[str, Any]) -> bool:
         """Format and dispatch the email summary report to the candidate."""

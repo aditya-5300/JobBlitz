@@ -15,7 +15,7 @@ from loguru import logger
 from playwright.async_api import BrowserContext, Page
 
 from config.settings import settings
-from src.automation.ats_engine import AdaptiveExternalApplyEngine
+from src.automation.ats_engine import AdaptiveExternalApplyEngine, strict_post_submit_verify
 from src.automation.browser_factory import BrowserFactory
 from src.automation.pending_questions_manager import PendingQuestionsManager
 from src.core.profile_repository import ProfileRepository
@@ -42,6 +42,15 @@ class MultiPortalApplyEngine:
     ) -> Dict[str, Any]:
         """Apply to a job listing on the target platform (Indeed, Cutshort, or Wellfound)."""
         is_dry_run = self.dry_run if dry_run is None else dry_run
+        if not is_dry_run and self.platform in ("indeed", "cutshort", "wellfound", "hirist"):
+            return {
+                "job_url": job_url,
+                "platform": self.platform,
+                "path": "disabled_on_hold",
+                "status": "failed",
+                "message": f"Secondary portal live automation for '{self.platform}' is currently ON HOLD (Naukri-only release).",
+                "dry_run": is_dry_run,
+            }
         is_dubai = "dubai" in location.lower() or "uae" in location.lower()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -226,7 +235,7 @@ class MultiPortalApplyEngine:
             target_page = popup or page
 
             # Fill Indeed Apply wizard steps
-            await self._step_through_indeed_modal(target_page, pdf_path, dry_run=dry_run)
+            verify_res = await self._step_through_indeed_modal(target_page, pdf_path, dry_run=dry_run)
 
             proof_file = settings.SCREENSHOTS_DIR / f"indeed_inapp_verification_{timestamp}.png"
             try:
@@ -235,13 +244,15 @@ class MultiPortalApplyEngine:
             except Exception:
                 proof = None
 
-            status = "applied"
+            res_status = verify_res.get("status", "failed")
+            is_uncertain = bool(verify_res.get("uncertain") or res_status == "uncertain")
             return {
                 "job_url": page.url,
                 "platform": "indeed",
                 "path": "path_1_easy_apply",
-                "status": status,
-                "message": "Autofilled Indeed in-app application form with profile credentials & resume.",
+                "status": "uncertain" if is_uncertain else res_status,
+                "uncertain": is_uncertain,
+                "message": verify_res.get("message") or "Indeed in-app application processed.",
                 "proof_screenshot": proof,
                 "dry_run": dry_run,
             }
@@ -270,8 +281,8 @@ class MultiPortalApplyEngine:
                 "dry_run": dry_run,
             }
 
-    async def _step_through_indeed_modal(self, page: Page, pdf_path: Path, dry_run: bool = True) -> None:
-        """Progress through Indeed Apply wizard steps."""
+    async def _step_through_indeed_modal(self, page: Page, pdf_path: Path, dry_run: bool = True) -> Dict[str, Any]:
+        """Progress through Indeed Apply wizard steps and verify final submission."""
         personal = self.candidate.get("personal", {})
         for step in range(5):
             await asyncio.sleep(2)
@@ -311,12 +322,13 @@ class MultiPortalApplyEngine:
                 "button:has-text('Submit your application'), button:has-text('Submit'), button[id*='submit']"
             )
             if submit_btn and await submit_btn.is_visible():
-                if dry_run:
-                    logger.info("[Indeed] Dry-Run Mode: Paused at final Indeed submission screen.")
-                else:
-                    await submit_btn.click()
-                    logger.info("[Indeed] Live Mode: Submitted application!")
-                break
+                return await strict_post_submit_verify(page, submit_btn, "indeed", dry_run)
+
+        return {
+            "portal_type": "indeed",
+            "status": "failed",
+            "message": "Indeed Submit button not reached (not submitted).",
+        }
 
     # =========================================================================
     # CUTSHORT APPLICATION LOGIC
@@ -385,20 +397,15 @@ class MultiPortalApplyEngine:
                 final_submit = await page.query_selector(
                     "button:has-text('Send application'), button:has-text('Submit Application'), button:has-text('Send')"
                 )
-                if final_submit and not dry_run:
-                    await final_submit.click()
-                    status = "applied"
-                    message = "Submitted application pitch directly on Cutshort."
-                else:
-                    status = "applied"
-                    message = "Cutshort application note filled and verified (Dry-Run)."
-
+                verify_res = await strict_post_submit_verify(page, final_submit, "cutshort", dry_run)
+                is_uncertain = bool(verify_res.get("uncertain"))
                 return {
                     "job_url": page.url,
                     "platform": "cutshort",
                     "path": "path_1_easy_apply",
-                    "status": status,
-                    "message": message,
+                    "status": "uncertain" if is_uncertain else verify_res.get("status", "failed"),
+                    "uncertain": is_uncertain,
+                    "message": verify_res.get("message", "Cutshort application processed."),
                     "proof_screenshot": proof,
                     "dry_run": dry_run,
                 }
@@ -490,20 +497,15 @@ class MultiPortalApplyEngine:
                 send_btn = await page.query_selector(
                     "button:has-text('Send application'), button:has-text('Apply'), [data-test='ApplyModalSubmitButton']"
                 )
-                if send_btn and not dry_run:
-                    await send_btn.click()
-                    status = "applied"
-                    message = "Submitted application note directly on Wellfound."
-                else:
-                    status = "applied"
-                    message = "Wellfound application note verified (Dry-Run)."
-
+                verify_res = await strict_post_submit_verify(page, send_btn, "wellfound", dry_run)
+                is_uncertain = bool(verify_res.get("uncertain"))
                 return {
                     "job_url": page.url,
                     "platform": "wellfound",
                     "path": "path_1_easy_apply",
-                    "status": status,
-                    "message": message,
+                    "status": "uncertain" if is_uncertain else verify_res.get("status", "failed"),
+                    "uncertain": is_uncertain,
+                    "message": verify_res.get("message", "Wellfound application processed."),
                     "proof_screenshot": proof,
                     "dry_run": dry_run,
                 }
@@ -614,21 +616,15 @@ class MultiPortalApplyEngine:
                 confirm_btn = await page.query_selector(
                     "button:has-text('Confirm Apply'), button:has-text('Submit'), button[type='submit'], .confirm-apply"
                 )
-                if confirm_btn and not dry_run:
-                    await confirm_btn.click()
-                    await asyncio.sleep(3)
-                    status = "applied"
-                    message = "Submitted application directly on Hirist.tech."
-                else:
-                    status = "applied"
-                    message = "Hirist application form verified (Dry-Run)."
-
+                verify_res = await strict_post_submit_verify(page, confirm_btn, "hirist", dry_run)
+                is_uncertain = bool(verify_res.get("uncertain"))
                 return {
                     "job_url": page.url,
                     "platform": "hirist",
                     "path": "path_1_easy_apply",
-                    "status": status,
-                    "message": message,
+                    "status": "uncertain" if is_uncertain else verify_res.get("status", "failed"),
+                    "uncertain": is_uncertain,
+                    "message": verify_res.get("message", "Hirist application processed."),
                     "proof_screenshot": proof,
                     "dry_run": dry_run,
                 }

@@ -49,6 +49,36 @@ app = FastAPI(
 enforce_single_process()
 
 
+@app.on_event("startup")
+async def _startup_phase2_recovery() -> None:
+    """Initialize Phase 2 SQLite schema, reclaim expired job leases, and resume active cron users."""
+    from src.core.db.engine import init_db
+    from src.core.db.store import list_active_cron_users, recover_expired_leases
+    init_db()
+    recovered = recover_expired_leases()
+    if recovered:
+        logger.info(f"[PHASE2-RECOVERY] Reclaimed {recovered} expired job lease(s) on startup.")
+    try:
+        active_crons = list_active_cron_users()
+        for row in active_crons:
+            uid = row["user_id"]
+            from config.settings import load_user_settings
+            from src.core.user_context import current_settings, current_user
+            t_user = current_user.set(uid)
+            t_cfg = current_settings.set(load_user_settings(uid))
+            try:
+                res = hourly_cron_service.start(
+                    portals=row.get("active_portals"),
+                    dry_run=row.get("dry_run"),
+                )
+                logger.info(f"[PHASE2-RECOVERY] Resumed HourlyApplyCron for user {uid}: {res.get('status')}")
+            finally:
+                current_settings.reset(t_cfg)
+                current_user.reset(t_user)
+    except Exception as exc:
+        logger.warning(f"[PHASE2-RECOVERY] Failed restoring active cron schedules: {exc}")
+
+
 @app.on_event("shutdown")
 def _release_process_lock_on_shutdown() -> None:
     release_process_lock()
@@ -568,34 +598,68 @@ async def _execute_naukri_apply(
 
 @app.post("/api/naukri/auto-apply")
 async def naukri_auto_apply_api(req: NaukriApplyRequest):
-    """Execute 3-Path Naukri Auto-Apply Engine (Easy Apply, In-App Questionnaire, External ATS)."""
-    from src.core.locks import try_user_execution
+    """Execute 3-Path Naukri Auto-Apply Engine using a job-level SQLite lease."""
+    import uuid as _uuid
+    from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
+    from src.core.db.store import claim_specific_job, classify_job_block_status, complete_job_lease, resolve_canonical_job_id
     from src.core.user_context import user_id
     logger.info(
         f"API Route: POST /api/naukri/auto-apply | URL: {req.job_url} | Location: {req.location} | "
         f"DryRun: {req.dry_run} | Excluded: {req.excluded_companies}"
     )
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        try:
-            result = await safe_playwright_exec(
+    uid = user_id()
+    job_key = resolve_canonical_job_id(uid, url=req.job_url, portal="naukri")
+    worker_id = f"direct_apply:{_uuid.uuid4().hex[:8]}"
+    claim = claim_specific_job(
+        uid,
+        job_key,
+        worker_id=worker_id,
+        lease_seconds=300,
+        portal="naukri",
+        source_workflow="direct_apply",
+        payload={"url": req.job_url, "location": req.location},
+        dry_run=req.dry_run,
+    )
+    if claim is None:
+        block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
+        return JSONResponse(
+            status_code=409,
+            content={"status": block_status, "message": block_message},
+        )
+    try:
+        result = await run_with_lease_heartbeat(
+            uid=uid,
+            queue_id=claim["queue_id"],
+            worker_id=worker_id,
+            coro=safe_playwright_exec(
                 _execute_naukri_apply,
                 req.job_url,
                 req.location,
                 req.dry_run,
                 req.excluded_companies,
-            )
-            return result
-        except Exception as e:
-            logger.error(f"Naukri auto-apply failed: {e}")
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+            ),
+            lease_seconds=300,
+            heartbeat_interval=60.0,
+        )
+        res_status = result.get("status", "applied") if isinstance(result, dict) else "failed"
+        q_status = "uncertain" if isinstance(result, dict) and result.get("uncertain") else ("completed" if res_status == "applied" else "failed")
+        complete_job_lease(uid, claim["queue_id"], worker_id, q_status)
+        return result
+    except LeaseLostError as exc:
+        return JSONResponse(status_code=409, content={"status": "uncertain", "message": str(exc)})
+    except asyncio.CancelledError:
+        complete_job_lease(
+            uid,
+            claim["queue_id"],
+            worker_id,
+            "uncertain",
+            error_message="Direct apply cancelled mid-flight; status uncertain until reconciled.",
+        )
+        raise
+    except Exception as e:
+        complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(e))
+        logger.error(f"Naukri auto-apply failed: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 async def _execute_scrape_and_apply(
@@ -648,6 +712,7 @@ async def _execute_scrape_and_apply(
                 dry_run=dry_run,
                 target_location=location,
                 excluded_companies=excluded_companies,
+                source_workflow="batch_apply",
             )
             all_results["indeed"] = res
             total_scraped += res.get("jobs_scraped", 0)
@@ -670,6 +735,7 @@ async def _execute_scrape_and_apply(
                 dry_run=dry_run,
                 target_location=location,
                 excluded_companies=excluded_companies,
+                source_workflow="batch_apply",
             )
             all_results["cutshort"] = res
             total_scraped += res.get("jobs_scraped", 0)
@@ -692,6 +758,7 @@ async def _execute_scrape_and_apply(
                 dry_run=dry_run,
                 target_location=location,
                 excluded_companies=excluded_companies,
+                source_workflow="batch_apply",
             )
             all_results["wellfound"] = res
             total_scraped += res.get("jobs_scraped", 0)
@@ -714,6 +781,7 @@ async def _execute_scrape_and_apply(
                 dry_run=dry_run,
                 target_location=location,
                 excluded_companies=excluded_companies,
+                source_workflow="batch_apply",
             )
             all_results["hirist"] = res
             total_scraped += res.get("jobs_scraped", 0)
@@ -741,37 +809,26 @@ async def _execute_scrape_and_apply(
 @app.post("/api/naukri/scrape-and-apply")
 @app.post("/api/multi-portal/scrape-and-apply")
 async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
-    """Scrape selected job portals for fresh GenAI jobs and auto-apply autonomously."""
-    from src.core.locks import try_user_execution
-    from src.core.user_context import user_id
+    """Scrape selected job portals and apply concurrently using SQLite job-level leases."""
     active_portals = req.portals or ["naukri"]
     logger.info(
         f"API Route: POST /api/scrape-and-apply | Portals: {active_portals} | Limit: {req.limit} | "
         f"Location: {req.location} | DryRun: {req.dry_run} | ExcludedCompanies: {req.excluded_companies}"
     )
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        try:
-            result = await safe_playwright_exec(
-                _execute_scrape_and_apply,
-                req.limit,
-                req.max_age_days,
-                req.location,
-                req.dry_run,
-                req.excluded_companies,
-                active_portals,
-            )
-            return result
-        except Exception as e:
-            logger.error(f"Autonomous multi-portal scrape and apply failed: {e}")
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    try:
+        result = await safe_playwright_exec(
+            _execute_scrape_and_apply,
+            req.limit,
+            req.max_age_days,
+            req.location,
+            req.dry_run,
+            req.excluded_companies,
+            active_portals,
+        )
+        return result
+    except Exception as e:
+        logger.error(f"Autonomous multi-portal scrape and apply failed: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/api/naukri/applied-jobs")
@@ -795,13 +852,15 @@ class DeleteJobsRequest(BaseModel):
 
 
 def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, List[str], int]:
-    """Remove given job IDs atomically from data/applied_jobs.json and backup ledgers."""
+    """Remove given job IDs atomically from Phase 2 SQLite store, job_queue, and JSON mirrors."""
+    from src.core.db.store import delete_applications, load_applications
     from src.core.json_store import get_path_lock, read_json, write_json_atomic
+    from src.core.user_context import user_id
+    uid = user_id()
+    db_deleted = delete_applications(uid, job_ids_to_delete)
     primary_file = settings.DATA_DIR / 'applied_jobs.json'
 
-    deleted_ids = []
-    remaining_count = 0
-
+    deleted_set = set(db_deleted)
     with get_path_lock(primary_file):
         current_ledger = read_json(primary_file, default={})
         if not isinstance(current_ledger, dict):
@@ -809,9 +868,8 @@ def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, L
         for jid in job_ids_to_delete:
             if jid in current_ledger:
                 del current_ledger[jid]
-                deleted_ids.append(jid)
+                deleted_set.add(jid)
         write_json_atomic(primary_file, current_ledger, indent=2)
-        remaining_count = len(current_ledger)
 
     for backup_file in settings.DATA_DIR.glob("*_applied_jobs.json"):
         try:
@@ -824,6 +882,8 @@ def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, L
         except Exception:
             logger.warning(f"Could not clean backup ledger {backup_file.name}")
 
+    remaining_count = len(load_applications(uid))
+    deleted_ids = list(deleted_set)
     return len(deleted_ids), deleted_ids, remaining_count
 
 
@@ -890,10 +950,30 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
         }
 
     retried_results = []
+    import uuid as _uuid
+    from src.core.db.store import claim_specific_job, complete_job_lease, upsert_application
+    from src.core.user_context import user_id as _user_id
+    uid = _user_id()
+    worker_id = f"retry_failed:{_uuid.uuid4().hex[:8]}"
+
     for job in failed_jobs:
         job_id = job.get("job_id")
         job_url = job.get("url") or job.get("job_url")
         if not job_id or not job_url:
+            continue
+
+        claim = claim_specific_job(
+            uid,
+            job_id,
+            worker_id=worker_id,
+            lease_seconds=300,
+            portal=job.get("source") or "naukri",
+            source_workflow="retry_failed",
+            payload=job,
+            dry_run=dry_run,
+        )
+        if claim is None:
+            logger.info(f"[RETRY-FAILED] Skipping {job_id}: currently leased by another workflow.")
             continue
 
         prev_count = job.get("retry_count", 0)
@@ -915,21 +995,45 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
         logger.info(f"[RETRY-FAILED] Retrying {job.get('title')} @ {job.get('company')} via {portal.upper()} (attempt {new_count})...")
 
         try:
+            from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
+
+            if portal != "naukri" and not dry_run:
+                hold_msg = f"Secondary portal live automation for '{portal}' is currently ON HOLD (Naukri-only release)."
+                complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=hold_msg)
+                retried_results.append({
+                    "job_id": job_id,
+                    "title": job.get("title"),
+                    "company": job.get("company"),
+                    "portal": portal,
+                    "status": "disabled_on_hold",
+                    "message": hold_msg,
+                })
+                continue
+
             if portal == "naukri":
                 engine = NaukriAutoApplyEngine(headless=True, dry_run=dry_run)
-                res = await engine.apply_to_job(
+                apply_coro = engine.apply_to_job(
                     job_url=job_url,
                     location=job.get("location", ""),
                     dry_run=dry_run,
                 )
             else:
                 engine = MultiPortalApplyEngine(platform=portal, headless=True, dry_run=dry_run)
-                res = await engine.apply_to_job(
+                apply_coro = engine.apply_to_job(
                     job_url=job_url,
                     location=job.get("location", ""),
                     dry_run=dry_run,
                     job_info=job,
                 )
+
+            res = await run_with_lease_heartbeat(
+                uid=uid,
+                queue_id=claim["queue_id"],
+                worker_id=worker_id,
+                coro=apply_coro,
+                lease_seconds=300,
+                heartbeat_interval=60.0,
+            )
 
             res_status = res.get("status", "applied")
             if res_status in ["failed", "error"]:
@@ -952,7 +1056,15 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "message": res.get("message") or f"Retried via {portal}.",
             }
             if res.get("uncertain") or res_status == "uncertain":
+                retry_entry["status"] = "uncertain"
                 retry_entry["uncertain"] = True
+                q_status = "uncertain"
+                final_status = "uncertain"
+            else:
+                q_status = "completed" if final_status == "applied" else "failed"
+
+            complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
+            upsert_application(uid, job_id, retry_entry, portal=portal, require_existing=True)
 
             def _apply_retry_update(cur: Dict[str, Any]) -> Dict[str, Any]:
                 if job_id not in cur:
@@ -973,6 +1085,50 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "status": final_status,
             })
             await asyncio.sleep(2)
+        except LeaseLostError as e:
+            logger.warning(f"[RETRY-FAILED] {e} (job={job_id})")
+            lost_entry = {
+                **job,
+                "applied_at": datetime.now().isoformat(),
+                "status": "uncertain",
+                "uncertain": True,
+                "retry_count": prev_count,
+                "error_message": str(e),
+                "dry_run": dry_run,
+                "message": str(e),
+            }
+            upsert_application(uid, job_id, lost_entry, portal=portal, require_existing=True)
+            retried_results.append({
+                "job_id": job_id,
+                "title": job.get("title"),
+                "company": job.get("company"),
+                "portal": portal,
+                "status": "uncertain",
+                "error": str(e),
+            })
+        except asyncio.CancelledError:
+            complete_job_lease(
+                uid,
+                claim["queue_id"],
+                worker_id,
+                "uncertain",
+                error_message="Retry cancelled mid-flight; status uncertain until reconciled.",
+            )
+            upsert_application(
+                uid,
+                job_id,
+                {
+                    **job,
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "dry_run": dry_run,
+                    "error_message": "Retry cancelled mid-flight; status uncertain until reconciled.",
+                    "message": "Retry cancelled mid-flight; status uncertain until reconciled.",
+                },
+                portal=portal,
+                require_existing=True,
+            )
+            raise
         except Exception as e:
             logger.error(f"[RETRY-FAILED] Exception retrying {job.get('title')}: {e}")
             from src.core.json_store import update_json_atomic
@@ -985,6 +1141,8 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "dry_run": dry_run,
                 "message": f"Retry error: {e}",
             }
+            complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(e))
+            upsert_application(uid, job_id, err_retry_entry, portal=portal, require_existing=True)
 
             def _apply_retry_err(cur: Dict[str, Any]) -> Dict[str, Any]:
                 if job_id not in cur:
@@ -1013,26 +1171,48 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
 
 @app.post("/api/jobs/retry-failed")
 async def retry_failed_applications(req: Optional[RetryFailedRequest] = None):
-    """Collect all jobs in applied_jobs.json with status in ['failed', 'error'],
-    reset them for retry, and execute application via MultiPortalApplyEngine / NaukriAutoApplyEngine."""
-    from src.core.locks import try_user_execution
-    from src.core.user_context import user_id
+    """Collect failed/error jobs and retry concurrently using SQLite job-level leases."""
     dry_run = req.dry_run if (req and req.dry_run is not None) else False
     logger.info(f"API Route: POST /api/jobs/retry-failed | DryRun: {dry_run}")
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        try:
-            return await safe_playwright_exec(_execute_retry_failed_jobs, dry_run)
-        except Exception as e:
-            logger.error(f"Error in retry_failed_applications: {e}")
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    try:
+        return await safe_playwright_exec(_execute_retry_failed_jobs, dry_run)
+    except Exception as e:
+        logger.error(f"Error in retry_failed_applications: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+class ReconcileJobRequest(BaseModel):
+    job_id: str
+    resolution: str  # "mark_applied" or "mark_failed"
+
+
+@app.post("/api/jobs/reconcile")
+async def reconcile_job_api(req: ReconcileJobRequest):
+    """Explicitly reconcile an uncertain application as verified-applied or safe-to-retry failed."""
+    from src.core.db.store import reconcile_uncertain_job
+    from src.core.user_context import user_id
+
+    if req.resolution not in ("mark_applied", "mark_failed"):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "resolution must be 'mark_applied' or 'mark_failed'."},
+        )
+    ok = reconcile_uncertain_job(user_id(), req.job_id, resolution=req.resolution)
+    if not ok:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "message": f"Job '{req.job_id}' not found."},
+        )
+    return {"status": "reconciled", "job_id": req.job_id, "resolution": req.resolution}
+
+
+@app.get("/api/queue/status")
+async def get_queue_status_api():
+    """Return active and recent Phase 2 SQLite job_queue items for the authenticated user."""
+    from src.core.db.store import list_queue_items
+    from src.core.user_context import user_id
+    items = list_queue_items(user_id())
+    return {"count": len(items), "items": items}
 
 
 @app.get("/api/logs/recent")
@@ -1081,26 +1261,17 @@ async def get_pending_questions_api():
 @app.post("/api/naukri/resolve-question")
 async def resolve_question_api(req: ResolveQuestionRequest):
     """Save candidate's answer to profile repository and immediately re-trigger auto-apply for that job."""
-    from src.core.locks import try_user_execution
-    from src.core.user_context import user_id
     logger.info(f"API Route: POST /api/naukri/resolve-question | Job: {req.job_id} | Answer: '{req.answer}'")
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        mgr = PendingQuestionsManager()
-        result = await mgr.resolve_and_reapply(
-            job_id=req.job_id,
-            question=req.question,
-            answer=req.answer,
-            dry_run=req.dry_run,
-        )
-        return result
+    mgr = PendingQuestionsManager()
+    result = await mgr.resolve_and_reapply(
+        job_id=req.job_id,
+        question=req.question,
+        answer=req.answer,
+        dry_run=req.dry_run,
+    )
+    if isinstance(result, dict) and result.get("status") in ("busy_job", "uncertain", "already_applied"):
+        return JSONResponse(status_code=409, content=result)
+    return result
 
 
 @app.delete("/api/naukri/pending-questions/{job_id}")
@@ -1135,32 +1306,21 @@ async def toggle_cron_api(portals: Optional[str] = None, dry_run: Optional[bool]
 @app.post("/api/cron/run-now")
 async def run_cron_now_api(dry_run: bool = False, portals: str = "naukri"):
     """Trigger an immediate autonomous apply run across portals and send report to email."""
-    from src.core.locks import try_user_execution
-    from src.core.user_context import user_id
     portals_list = [p.strip().lower() for p in portals.split(",") if p.strip()]
     if not portals_list:
         portals_list = ["naukri"]
     logger.info(f"API Route: POST /api/cron/run-now | Executing immediate cycle (dry_run={dry_run}, portals={portals_list})")
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        try:
-            summary = await hourly_cron_service.run_single_cycle(dry_run=dry_run, portals=portals_list)
-            await hourly_cron_service._send_email_report(summary)
-            return {
-                "status": "success",
-                "message": f"Autonomous run completed across {', '.join(portals_list)} and report dispatched to {hourly_cron_service.recipient_email}",
-                "summary": summary,
-            }
-        except Exception as e:
-            logger.error(f"Error in manual cron run: {e}")
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    try:
+        summary = await hourly_cron_service.run_single_cycle(dry_run=dry_run, portals=portals_list)
+        await hourly_cron_service._send_email_report(summary)
+        return {
+            "status": "success",
+            "message": f"Autonomous run completed across {', '.join(portals_list)} and report dispatched to {hourly_cron_service.recipient_email}",
+            "summary": summary,
+        }
+    except Exception as e:
+        logger.error(f"Error in manual cron run: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 # =============================================================================
@@ -1372,24 +1532,69 @@ async def _execute_auto_apply(url: str, location: str, dry_run: bool) -> Dict[st
 
 @app.post("/api/auto-apply/run")
 async def auto_apply_api(req: AutoApplyRequest):
-    """Playwright Auto-Apply execution endpoint (Windows Proactor safe)."""
-    from src.core.locks import try_user_execution
+    """Playwright Auto-Apply execution endpoint (Windows Proactor safe) with job-level lease."""
+    import uuid as _uuid
+    import uuid as _uuid
+    from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
+    from src.core.db.store import claim_specific_job, classify_job_block_status, complete_job_lease, resolve_canonical_job_id
+    from src.core.job_identity import infer_portal_from_url
     from src.core.user_context import user_id
-    with try_user_execution(user_id(), "apply_pipeline") as acquired:
-        if not acquired:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "status": "busy",
-                    "message": "Another apply or retry cycle is already running for your account. Please wait for it to finish.",
-                },
-            )
-        try:
-            result = await safe_playwright_exec(_execute_auto_apply, req.url, req.location, req.dry_run)
-            return result
-        except Exception as e:
-            logger.error(f"Auto apply failed: {e}")
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    uid = user_id()
+    portal_name = infer_portal_from_url(req.url, fallback="external")
+    if portal_name in ("indeed", "cutshort", "wellfound", "hirist") and not req.dry_run:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "status": "disabled_on_hold",
+                "message": f"Secondary portal live automation for '{portal_name}' is currently ON HOLD (Naukri-only release).",
+            },
+        )
+    job_key = resolve_canonical_job_id(uid, url=req.url, portal=portal_name)
+    worker_id = f"auto_apply:{_uuid.uuid4().hex[:8]}"
+    claim = claim_specific_job(
+        uid,
+        job_key,
+        worker_id=worker_id,
+        lease_seconds=300,
+        portal=portal_name,
+        source_workflow="direct_apply",
+        payload={"url": req.url, "location": req.location},
+        dry_run=req.dry_run,
+    )
+    if claim is None:
+        block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
+        return JSONResponse(
+            status_code=409,
+            content={"status": block_status, "message": block_message},
+        )
+    try:
+        result = await run_with_lease_heartbeat(
+            uid=uid,
+            queue_id=claim["queue_id"],
+            worker_id=worker_id,
+            coro=safe_playwright_exec(_execute_auto_apply, req.url, req.location, req.dry_run),
+            lease_seconds=300,
+            heartbeat_interval=60.0,
+        )
+        res_status = result.get("status", "applied") if isinstance(result, dict) else "failed"
+        q_status = "uncertain" if isinstance(result, dict) and result.get("uncertain") else ("completed" if res_status == "applied" else "failed")
+        complete_job_lease(uid, claim["queue_id"], worker_id, q_status)
+        return result
+    except LeaseLostError as exc:
+        return JSONResponse(status_code=409, content={"status": "uncertain", "message": str(exc)})
+    except asyncio.CancelledError:
+        complete_job_lease(
+            uid,
+            claim["queue_id"],
+            worker_id,
+            "uncertain",
+            error_message="Direct auto-apply cancelled mid-flight; status uncertain until reconciled.",
+        )
+        raise
+    except Exception as e:
+        complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(e))
+        logger.error(f"Auto apply failed: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 sim_sessions: Dict[str, NegotiationSimulatorEngine] = {}

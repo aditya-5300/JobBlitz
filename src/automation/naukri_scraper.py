@@ -39,28 +39,32 @@ class NaukriJobScraper:
                 write_json_atomic(self.APPLIED_LEDGER_PATH, {}, indent=2)
 
     def load_applied_ledger(self) -> Dict[str, Dict[str, Any]]:
-        """Load history of applied jobs safely."""
-        from src.core.json_store import read_json
-        data = read_json(self.APPLIED_LEDGER_PATH, default={})
-        return data if isinstance(data, dict) else {}
+        """Load history of applied jobs from Phase 2 SQLite store (auto-migrating JSON on first read)."""
+        from src.core.db.store import load_applications
+        from src.core.user_context import user_id
+        return load_applications(user_id())
 
     def save_applied_ledger(self, ledger: Dict[str, Dict[str, Any]]) -> None:
-        """Persist applied jobs history atomically with per-path locking."""
+        """Persist applied jobs history to SQLite and atomic JSON mirror."""
+        from src.core.db.store import upsert_application
         from src.core.json_store import write_json_atomic
+        from src.core.user_context import user_id
+        uid = user_id()
+        for jid, entry in (ledger or {}).items():
+            if isinstance(entry, dict):
+                upsert_application(uid, str(jid), entry, portal=entry.get("source") or "naukri")
         write_json_atomic(self.APPLIED_LEDGER_PATH, ledger, indent=2)
 
     def _record_ledger_entry(self, job_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
-        """Transactionally record a single job entry without overwriting applied/submitted/uncertain records."""
-        from src.core.json_store import update_json_atomic
+        """Transactionally record a single job entry in SQLite and export non-authoritative JSON mirror."""
+        from src.automation.apply_cycle_helper import mirror_ledger_entry_best_effort
+        from src.core.db.store import load_applications, upsert_application
+        from src.core.user_context import user_id
 
-        def _mutator(cur: Dict[str, Any]) -> Dict[str, Any]:
-            existing = cur.get(job_id, {})
-            if existing.get("status") in ("applied", "submitted", "uncertain") or existing.get("uncertain"):
-                if entry.get("status") != "applied":
-                    return cur
-            return {**cur, job_id: entry}
-
-        return update_json_atomic(self.APPLIED_LEDGER_PATH, _mutator)
+        uid = user_id()
+        upsert_application(uid, job_id, entry, portal=entry.get("source") or "naukri")
+        mirror_ledger_entry_best_effort(self.APPLIED_LEDGER_PATH, job_id, entry)
+        return load_applications(uid)
 
     @staticmethod
     def check_session_health(state_file: Optional[Path] = None) -> Dict[str, Any]:
@@ -303,6 +307,7 @@ class NaukriJobScraper:
         dry_run: bool = True,
         target_location: str = "",
         excluded_companies: Optional[List[str]] = None,
+        source_workflow: str = "batch_apply",
         **kwargs,
     ) -> Dict[str, Any]:
         """Complete Autonomous Cycle: Scrape fresh listings (<= 20d), filter excluded companies,
@@ -337,31 +342,16 @@ class NaukriJobScraper:
                 "dry_run": dry_run,
             }
 
-        # Deduplicate against ledger and company exclusion list
-        unapplied_jobs = []
-        excluded_skipped_count = 0
-        for j in scraped_jobs:
-            job_id = j["job_id"]
-            if job_id in ledger:
-                entry = ledger[job_id]
-                entry_status = entry.get("status", "")
-                if entry_status in ("applied", "submitted", "uncertain") or entry.get("uncertain"):
-                    continue
-                if entry_status in ("failed", "error"):
-                    retry_count = entry.get("retry_count", 0)
-                    if retry_count >= 3:
-                        continue
-                    j["retry_count"] = retry_count
-                else:
-                    continue
+        # Deduplicate against SQLite ledger (separating dry-run and live states) and company exclusions
+        from src.automation.apply_cycle_helper import execute_leased_apply_cycle, filter_unapplied_jobs
 
-            if excluded_companies and ProfileRepository.is_company_excluded(j["company"], excluded_companies):
-                excluded_skipped_count += 1
-                logger.info(f"[EXCLUDED] Skipping unapplied job '{j['title']}' @ '{j['company']}'")
-                continue
-            unapplied_jobs.append(j)
-
-        already_applied_count = len(scraped_jobs) - len(unapplied_jobs) - excluded_skipped_count
+        unapplied_jobs, already_applied_count, excluded_skipped_count = filter_unapplied_jobs(
+            scraped_jobs,
+            ledger,
+            dry_run=dry_run,
+            excluded_companies=excluded_companies,
+            portal_label="Naukri",
+        )
 
         logger.info(
             f"Discovery Stats: Scraped {len(scraped_jobs)} fresh jobs (<= {max_age_days}d). "
@@ -372,99 +362,26 @@ class NaukriJobScraper:
         apply_queue = unapplied_jobs[:max_jobs_to_apply]
         apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run)
 
-        applied_results: List[Dict[str, Any]] = []
+        async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
+            return await apply_engine.apply_to_job(
+                job_url=job["url"],
+                location=target_location,
+                dry_run=dry_run,
+                excluded_companies=excluded_companies,
+            )
 
-        applied_this_run: set = set()
-        for idx, job in enumerate(apply_queue):
-            if excluded_companies and ProfileRepository.is_company_excluded(job["company"], excluded_companies):
-                logger.info(f"[EXCLUDED] Pre-apply check: Skipping {job['title']} @ {job['company']}")
-                continue
-            # Skip if already attempted in this cycle (error guard)
-            if job["job_id"] in applied_this_run:
-                logger.info(f"[SKIP] Already attempted this cycle: {job['title']} @ {job['company']}")
-                continue
-            applied_this_run.add(job["job_id"])
-
-            prev_retry_count = ledger.get(job["job_id"], {}).get("retry_count", job.get("retry_count", 0))
-            logger.info(f"[{idx + 1}/{len(apply_queue)}] Auto-applying to: {job['title']} @ {job['company']}")
-            try:
-                # Apply using 3-Path Engine
-                app_res = await apply_engine.apply_to_job(
-                    job_url=job["url"],
-                    location=target_location,
-                    dry_run=dry_run,
-                    excluded_companies=excluded_companies,
-                )
-
-                res_status = app_res.get("status", "applied")
-                if res_status in ["failed", "error"]:
-                    status = "failed"
-                    new_retry_count = prev_retry_count + 1
-                    err_msg = app_res.get("message") or "Application failed"
-                else:
-                    status = "applied"
-                    new_retry_count = prev_retry_count
-                    err_msg = None
-
-                # Record in ledger atomically so concurrent deletes/updates are not lost
-                from src.core.json_store import update_json_atomic
-                entry = {
-                    "job_id": job["job_id"],
-                    "title": job["title"],
-                    "company": job["company"],
-                    "url": job["url"],
-                    "location": job["location"],
-                    "age_days": job.get("age_days", 0),
-                    "date_posted_str": job.get("date_posted_str", ""),
-                    "applied_at": datetime.now().isoformat(),
-                    "path": app_res.get("path", "unknown"),
-                    "status": status,
-                    "retry_count": new_retry_count,
-                    "error_message": err_msg,
-                    "dry_run": dry_run,
-                    "proof_screenshot": app_res.get("proof_screenshot"),
-                    "message": app_res.get("message"),
-                }
-                if app_res.get("uncertain") or res_status == "uncertain":
-                    entry["uncertain"] = True
-                ledger = self._record_ledger_entry(job["job_id"], entry)
-
-                applied_results.append({
-                    "job": job,
-                    "result": app_res,
-                })
-
-                # Polite human-like delay between job applications
-                if idx < len(apply_queue) - 1:
-                    await asyncio.sleep(4)
-
-            except Exception as e:
-                logger.error(f"Error auto-applying to {job['title']}: {e}")
-                new_retry_count = prev_retry_count + 1
-                # Record error in ledger atomically so it won't be retried next cycle
-                from src.core.json_store import update_json_atomic
-                err_entry = {
-                    "job_id": job["job_id"],
-                    "title": job["title"],
-                    "company": job["company"],
-                    "url": job["url"],
-                    "location": job["location"],
-                    "age_days": job.get("age_days", 0),
-                    "date_posted_str": job.get("date_posted_str", ""),
-                    "applied_at": datetime.now().isoformat(),
-                    "path": "error",
-                    "status": "failed",
-                    "retry_count": new_retry_count,
-                    "error_message": str(e),
-                    "dry_run": dry_run,
-                    "proof_screenshot": None,
-                    "message": str(e),
-                }
-                ledger = self._record_ledger_entry(job["job_id"], err_entry)
-                applied_results.append({
-                    "job": job,
-                    "result": {"status": "failed", "message": str(e)},
-                })
+        applied_results, ledger = await execute_leased_apply_cycle(
+            apply_queue=apply_queue,
+            ledger=ledger,
+            portal="naukri",
+            source_workflow=source_workflow,
+            dry_run=dry_run,
+            excluded_companies=excluded_companies,
+            apply_fn=_apply_one,
+            record_fn=self._record_ledger_entry,
+            delay_seconds=4.0,
+            portal_label="Naukri",
+        )
 
         return {
             "status": "cycle_completed",

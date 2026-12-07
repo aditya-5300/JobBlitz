@@ -247,10 +247,18 @@ class NaukriAutoApplyEngine:
                     page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
                 )
 
-            # 5. Safe dry-run verified or completed
+            # 5. Live mode must never mark 'applied' without portal confirmation
+            if is_dry_run:
+                result["path"] = "path_1_easy_apply"
+                result["status"] = "applied"
+                result["message"] = "Apply flow verified in safe dry-run mode."
+                result["proof_screenshot"] = None
+                return result
+
             result["path"] = "path_1_easy_apply"
-            result["status"] = "applied"
-            result["message"] = "Apply button clicked and application recorded."
+            result["status"] = "uncertain"
+            result["uncertain"] = True
+            result["message"] = "Apply button clicked, but portal confirmation could not be verified."
             result["proof_screenshot"] = None
             return result
 
@@ -506,6 +514,16 @@ class NaukriAutoApplyEngine:
             q_text = await self._get_current_question_text(scope)
             logger.info(f"Questionnaire Step {step + 1} Prompt: '{q_text}'")
 
+            from src.automation.pending_questions_manager import is_non_answerable_question
+            if q_text and is_non_answerable_question(q_text):
+                logger.warning(f"Non-answerable verification/chrome prompt detected: '{q_text}'. Aborting questionnaire.")
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "failed",
+                    "message": f"Portal presented non-answerable prompt '{q_text}' (not submitted).",
+                    "dry_run": dry_run,
+                }
+
             # 1. Check for Radio Buttons or Clickable Chips inside scope
             chips = await scope.query_selector_all(
                 ".ssrc__radio-btn-container, label.ssrc__label, .singleselect-radiobutton-container label, "
@@ -609,6 +627,20 @@ class NaukriAutoApplyEngine:
             else:
                 await page.keyboard.press("Enter")
                 await asyncio.sleep(1)
+
+        if not dry_run and not await self._check_easy_apply_success(page):
+            return {
+                "path": "path_2_in_app_questionnaire",
+                "status": "uncertain",
+                "uncertain": True,
+                "message": (
+                    f"Completed {len(answered_questions)} screening questions, "
+                    "but portal submission confirmation could not be verified."
+                ),
+                "questions_answered": answered_questions,
+                "proof_screenshot": None,
+                "dry_run": dry_run,
+            }
 
         return {
             "path": "path_2_in_app_questionnaire",
@@ -795,16 +827,19 @@ class NaukriAutoApplyEngine:
                 status = "failed"
 
         # 5. Workday Final Submit handling if Workday
+        workday_uncertain = False
         if is_workday and not dry_run and status != "failed":
+            from src.automation.ats_engine import strict_post_submit_verify
+
             submit_btn = await page.query_selector(
                 "[data-automation-id='bottom-navigation-submit-button'], button:has-text('Submit Application')"
             )
-            if submit_btn and await submit_btn.is_visible():
-                await submit_btn.click()
-                logger.info("Successfully submitted Workday application!")
-                status = "applied"
-                message = f"Submitted Workday application ({login_email})."
-                await asyncio.sleep(3)
+            verify_res = await strict_post_submit_verify(page, submit_btn, "workday", dry_run)
+            status = verify_res.get("status", "failed")
+            message = verify_res.get("message", message)
+            workday_uncertain = bool(verify_res.get("uncertain"))
+            if workday_uncertain:
+                status = "uncertain"
 
         out = {
             "path": "path_3_external_ats",
@@ -816,7 +851,7 @@ class NaukriAutoApplyEngine:
             "proof_screenshot": proof,
             "dry_run": dry_run,
         }
-        if fill_rep.get("uncertain") or fill_rep.get("status") == "uncertain":
+        if workday_uncertain or fill_rep.get("uncertain") or fill_rep.get("status") == "uncertain":
             out["uncertain"] = True
         return out
 

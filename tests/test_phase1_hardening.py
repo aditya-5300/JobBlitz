@@ -160,39 +160,12 @@ class Phase1HardeningTests(unittest.TestCase):
             current_user.reset(tok)
 
     def test_03_execution_guards_409_busy_user_isolation_and_release(self):
-        # Hold lock for user A
+        # Phase 2 replaced coarse apply_pipeline 409 blocking with per-job SQLite leases,
+        # while try_user_execution remains intact for scoped operations and exception/cancel release.
         with try_user_execution(self.uid_a, "apply_pipeline") as acquired:
             self.assertTrue(acquired)
             self.assertTrue(is_user_execution_active(self.uid_a, "apply_pipeline"))
             self.assertFalse(is_user_execution_active(self.uid_b, "apply_pipeline"))
-
-            # User A endpoints must return 409 Conflict
-            r1 = self.client_a.post("/api/naukri/scrape-and-apply", json={"dry_run": True})
-            self.assertEqual(r1.status_code, 409)
-
-            r2 = self.client_a.post("/api/jobs/retry-failed", json={"dry_run": True})
-            self.assertEqual(r2.status_code, 409)
-
-            r3 = self.client_a.post("/api/cron/run-now")
-            self.assertEqual(r3.status_code, 409)
-
-            r4 = self.client_a.post(
-                "/api/naukri/resolve-question",
-                json={"job_id": "question-job", "question": "May we contact you?", "answer": "No", "dry_run": True},
-            )
-            self.assertEqual(r4.status_code, 409)
-
-            r5 = self.client_a.post(
-                "/api/naukri/auto-apply",
-                json={"job_url": "https://www.naukri.com/job-listings-1", "dry_run": True},
-            )
-            self.assertEqual(r5.status_code, 409)
-
-            r6 = self.client_a.post(
-                "/api/auto-apply/run",
-                json={"url": "https://www.naukri.com/job-listings-1", "dry_run": True},
-            )
-            self.assertEqual(r6.status_code, 409)
 
             # User B can acquire independently
             with try_user_execution(self.uid_b, "apply_pipeline") as acquired_b:
@@ -408,7 +381,7 @@ class Phase1HardeningTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 enforce_single_process()
 
-        # 2. Real concurrent HTTP requests: first holds execution, second gets 409, user B succeeds
+        # 2. Real concurrent HTTP requests: Batch Apply runs independently without global 409 blocking
         entered = threading.Event()
         release = threading.Event()
 
@@ -430,7 +403,7 @@ class Phase1HardeningTests(unittest.TestCase):
             t1.join(timeout=5)
 
         self.assertEqual(results["a1"], 200)
-        self.assertEqual(results["a2"], 409)
+        self.assertEqual(results["a2"], 200)
 
         # 3. Worker-thread completion before lock release on asyncio.CancelledError
         worker_started = threading.Event()

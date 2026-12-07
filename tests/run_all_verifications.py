@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 PROJECT_ROOT=Path(__file__).resolve().parent.parent
-SUITES=[('User isolation','tests.test_user_isolation'),('Workflow compatibility','tests.test_workflow_compatibility'),('Phase 1 hardening','tests.test_phase1_hardening')]
+SUITES=[('User isolation','tests.test_user_isolation'),('Workflow compatibility','tests.test_workflow_compatibility'),('Phase 1 hardening','tests.test_phase1_hardening'),('Phase 2 SQLite queue','tests.test_phase2_sqlite_queue')]
 def run_suite(name,module):
     result=subprocess.run([sys.executable,'-m','unittest',module,'-v'],cwd=PROJECT_ROOT,capture_output=True,text=True,encoding='utf-8',errors='replace')
     print(result.stdout)

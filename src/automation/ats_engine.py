@@ -9,7 +9,166 @@ from config.settings import settings
 from src.core.logger import logger
 from src.core.profile_repository import ProfileRepository
 from src.core.llm_router import LLMRouter
-from src.automation.pending_questions_manager import PendingQuestionsManager
+from src.automation.pending_questions_manager import (
+    PendingQuestionsManager,
+    is_non_answerable_question,
+)
+
+
+async def strict_post_submit_verify(
+    page: Page,
+    submit_btn: Any,
+    portal_type: str,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """Verify form readiness, guard against login walls/CAPTCHAs/errors, and require current-submit evidence."""
+    label = portal_type.title()
+    if not submit_btn or not await submit_btn.is_visible():
+        return {
+            "portal_type": portal_type,
+            "status": "failed",
+            "message": f"{label} Submit button not reached (not submitted).",
+        }
+
+    has_pw = bool(await page.query_selector("input[type='password']:visible"))
+    if has_pw:
+        return {
+            "portal_type": portal_type,
+            "status": "failed",
+            "message": f"{label} portal requires login/account sign-in (not submitted).",
+        }
+
+    has_captcha = bool(
+        await page.query_selector(
+            "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
+            ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
+        )
+    )
+    if has_captcha:
+        return {
+            "portal_type": portal_type,
+            "status": "failed",
+            "message": f"{label} form requires CAPTCHA verification (not submitted).",
+        }
+
+    if dry_run:
+        return {
+            "portal_type": portal_type,
+            "status": "applied",
+            "message": f"{label} application verified in safe dry-run mode.",
+        }
+
+    try:
+        pre_url = (page.url or "").lower().split("?")[0]
+        pre_body = ""
+        try:
+            pre_body = (await page.inner_text("body") or "").lower()
+        except Exception:
+            try:
+                pre_body = str(await page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+            except Exception:
+                pre_body = ""
+
+        await submit_btn.scroll_into_view_if_needed()
+        await submit_btn.click()
+        await asyncio.sleep(3)
+
+        if bool(await page.query_selector("input[type='password']:visible")):
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} portal redirected to login/sign-in after submit (not submitted).",
+            }
+        if bool(await page.query_selector(
+            "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
+            ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
+        )):
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} triggered CAPTCHA after submit (not submitted).",
+            }
+
+        has_invalid = False
+        try:
+            has_invalid = bool(await page.evaluate("() => !!document.querySelector('form :invalid')"))
+        except Exception:
+            pass
+        if has_invalid:
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "message": f"{label} form blocked by missing required fields (not submitted).",
+            }
+
+        try:
+            err_el = await page.query_selector(
+                ".error:visible, .field-error:visible, .form-error:visible, .alert-danger:visible, [role='alert']:visible"
+            )
+            if err_el:
+                err_txt = ((await err_el.inner_text()) or "").strip()
+                if err_txt and any(w in err_txt.lower() for w in ("error", "required", "invalid", "failed", "unable", "fix")):
+                    return {
+                        "portal_type": portal_type,
+                        "status": "failed",
+                        "message": f"{label} form returned validation/server error: {err_txt[:120]}",
+                    }
+        except Exception:
+            pass
+
+        post_url = (page.url or "").lower().split("?")[0]
+        body_text = ""
+        try:
+            body_text = (await page.inner_text("body") or "").lower()
+        except Exception:
+            try:
+                body_text = str(await page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+            except Exception:
+                body_text = ""
+
+        confirmation_phrases = (
+            "thank you for applying",
+            "thanks for applying",
+            "thank you for your application",
+            "your application has been submitted",
+            "application has been submitted",
+            "we have received your application",
+            "your application has been received",
+            "application sent",
+            "applied successfully",
+        )
+        url_tokens = (
+            "/confirmation",
+            "/thank-you",
+            "/thank_you",
+            "/application-received",
+            "/application-submitted",
+        )
+        url_confirmed = post_url != pre_url and any(tok in post_url for tok in url_tokens)
+        text_confirmed = any(
+            phrase in body_text and phrase not in pre_body
+            for phrase in confirmation_phrases
+        )
+
+        if not (url_confirmed or text_confirmed):
+            return {
+                "portal_type": portal_type,
+                "status": "failed",
+                "uncertain": True,
+                "message": f"{label} submission unconfirmed (no new post-submit confirmation indicator; marked uncertain to prevent duplicate retry).",
+            }
+
+        return {
+            "portal_type": portal_type,
+            "status": "applied",
+            "message": f"{label} application submitted and confirmed.",
+        }
+    except Exception as exc:
+        return {
+            "portal_type": portal_type,
+            "status": "failed",
+            "message": f"{label} submission failed: {exc}",
+        }
 
 
 class AdaptiveExternalApplyEngine:
@@ -291,7 +450,7 @@ class AdaptiveExternalApplyEngine:
 
                 ctx = await self._extract_element_context(ta)
                 prompt = ctx["prompt"]
-                if not prompt:
+                if not prompt or is_non_answerable_question(prompt):
                     continue
 
                 logger.info(f"Adaptive ATS: Detected open-ended question: '{prompt[:60]}...'")
@@ -319,7 +478,14 @@ class AdaptiveExternalApplyEngine:
 
                 ctx = await self._extract_element_context(inp)
                 prompt = ctx["prompt"]
-                if not prompt or len(prompt) < 3:
+                if not prompt or len(prompt) < 3 or is_non_answerable_question(prompt):
+                    continue
+
+                attr_blob = " ".join(
+                    str(await inp.get_attribute(attr) or "")
+                    for attr in ("name", "id", "placeholder", "class", "aria-label")
+                ).lower()
+                if any(tok in attr_blob for tok in ("captcha", "recaptcha", "hcaptcha", "turnstile")):
                     continue
 
                 # Skip standard fields already handled by standard contact filler
@@ -347,7 +513,7 @@ class AdaptiveExternalApplyEngine:
                 options = await sel.query_selector_all("option")
                 opt_texts = [(await o.inner_text()).strip() for o in options if (await o.inner_text()).strip()]
 
-                if not prompt or not opt_texts:
+                if not prompt or not opt_texts or is_non_answerable_question(prompt):
                     continue
 
                 ans_details = self.profile_repo.get_answer_details(prompt, choices=opt_texts, is_dubai=is_dubai)
@@ -560,155 +726,7 @@ class AdaptiveExternalApplyEngine:
         dry_run: bool,
     ) -> Dict[str, Any]:
         """Verify form readiness, guard against login walls/CAPTCHAs, and require submit evidence."""
-        label = portal_type.title()
-        if not submit_btn or not await submit_btn.is_visible():
-            return {
-                "portal_type": portal_type,
-                "status": "failed",
-                "message": f"{label} Submit button not reached (not submitted).",
-            }
-
-        has_pw = bool(await self.page.query_selector("input[type='password']:visible"))
-        if has_pw:
-            return {
-                "portal_type": portal_type,
-                "status": "failed",
-                "message": f"{label} portal requires login/account sign-in (not submitted).",
-            }
-
-        has_captcha = bool(
-            await self.page.query_selector(
-                "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
-                ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
-            )
-        )
-        if has_captcha:
-            return {
-                "portal_type": portal_type,
-                "status": "failed",
-                "message": f"{label} form requires CAPTCHA verification (not submitted).",
-            }
-
-        if dry_run:
-            return {
-                "portal_type": portal_type,
-                "status": "applied",
-                "message": f"{label} application verified in safe dry-run mode.",
-            }
-
-        try:
-            # Capture pre-submit URL and text so preexisting job-description phrases cannot fake confirmation
-            pre_url = (self.page.url or "").lower().split("?")[0]
-            pre_body = ""
-            try:
-                pre_body = (await self.page.inner_text("body") or "").lower()
-            except Exception:
-                try:
-                    pre_body = str(await self.page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
-                except Exception:
-                    pre_body = ""
-
-            await submit_btn.scroll_into_view_if_needed()
-            await submit_btn.click()
-            await asyncio.sleep(3)
-
-            # Post-submit checks for login wall, CAPTCHA, HTML5 invalid fields, and server-side errors
-            if bool(await self.page.query_selector("input[type='password']:visible")):
-                return {
-                    "portal_type": portal_type,
-                    "status": "failed",
-                    "message": f"{label} portal redirected to login/sign-in after submit (not submitted).",
-                }
-            if bool(await self.page.query_selector(
-                "input[name*='captcha' i]:visible, input[placeholder*='captcha' i]:visible, "
-                ".g-recaptcha:visible, iframe[src*='recaptcha']:visible, iframe[src*='turnstile']:visible"
-            )):
-                return {
-                    "portal_type": portal_type,
-                    "status": "failed",
-                    "message": f"{label} triggered CAPTCHA after submit (not submitted).",
-                }
-
-            has_invalid = False
-            try:
-                has_invalid = bool(await self.page.evaluate("() => !!document.querySelector('form :invalid')"))
-            except Exception:
-                pass
-            if has_invalid:
-                return {
-                    "portal_type": portal_type,
-                    "status": "failed",
-                    "message": f"{label} form blocked by missing required fields (not submitted).",
-                }
-
-            try:
-                err_el = await self.page.query_selector(
-                    ".error:visible, .field-error:visible, .form-error:visible, .alert-danger:visible, [role='alert']:visible"
-                )
-                if err_el:
-                    err_txt = ((await err_el.inner_text()) or "").strip()
-                    if err_txt and any(w in err_txt.lower() for w in ("error", "required", "invalid", "failed", "unable", "fix")):
-                        return {
-                            "portal_type": portal_type,
-                            "status": "failed",
-                            "message": f"{label} form returned validation/server error: {err_txt[:120]}",
-                        }
-            except Exception:
-                pass
-
-            post_url = (self.page.url or "").lower().split("?")[0]
-            body_text = ""
-            try:
-                body_text = (await self.page.inner_text("body") or "").lower()
-            except Exception:
-                try:
-                    body_text = str(await self.page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
-                except Exception:
-                    body_text = ""
-
-            # Only count unambiguous confirmation phrases that newly appeared after submit
-            confirmation_phrases = (
-                "thank you for applying",
-                "thanks for applying",
-                "thank you for your application",
-                "your application has been submitted",
-                "application has been submitted",
-                "we have received your application",
-                "your application has been received",
-            )
-            url_tokens = (
-                "/confirmation",
-                "/thank-you",
-                "/thank_you",
-                "/application-received",
-                "/application-submitted",
-            )
-            url_confirmed = post_url != pre_url and any(tok in post_url for tok in url_tokens)
-            text_confirmed = any(
-                phrase in body_text and phrase not in pre_body
-                for phrase in confirmation_phrases
-            )
-
-            if not (url_confirmed or text_confirmed):
-                # Mark uncertain rather than plain failed so automatic retry loops never double-submit
-                return {
-                    "portal_type": portal_type,
-                    "status": "failed",
-                    "uncertain": True,
-                    "message": f"{label} submission unconfirmed (no new post-submit confirmation indicator; marked uncertain to prevent duplicate retry).",
-                }
-
-            return {
-                "portal_type": portal_type,
-                "status": "applied",
-                "message": f"{label} application submitted and confirmed.",
-            }
-        except Exception as exc:
-            return {
-                "portal_type": portal_type,
-                "status": "failed",
-                "message": f"{label} submission failed: {exc}",
-            }
+        return await strict_post_submit_verify(self.page, submit_btn, portal_type, dry_run)
 
     async def _apply_greenhouse_flow(self, pdf_path: Path, is_dubai: bool, dry_run: bool) -> Dict[str, Any]:
         """Specialized Greenhouse application handler (boards.greenhouse.io/*)."""

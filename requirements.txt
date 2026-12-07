@@ -41,6 +41,10 @@ apscheduler>=3.10.4
 schedule>=1.2.2
 pytz>=2024.2
 
+# Database & Migrations (Phase 2 SQLite WAL / PostgreSQL-ready)
+sqlalchemy>=2.0.0
+alembic>=1.13.0
+
 # Integrations: Google Workspace & CRM
 google-api-python-client>=2.151.0
 google-auth-httplib2>=0.2.0

@@ -947,6 +947,11 @@
                             <span>Skipped / Excluded</span>
                             <span id="chip-count-skipped" class="px-1.5 py-0.2 rounded-full bg-slate-900 text-slate-400 font-mono text-[10px]">0</span>
                         </button>
+                        <button type="button" onclick="setQuickFilter('uncertain')" data-filter="uncertain" class="kpi-filter-chip px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 text-orange-300 border border-orange-500/30 transition flex items-center space-x-1.5">
+                            <i class="fa-solid fa-circle-question text-[10px] text-orange-400"></i>
+                            <span>Uncertain</span>
+                            <span id="chip-count-uncertain" class="px-1.5 py-0.2 rounded-full bg-orange-950 text-orange-400 font-mono text-[10px]">0</span>
+                        </button>
                         <button type="button" onclick="setQuickFilter('error')" data-filter="error" class="kpi-filter-chip px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 text-rose-300 border border-rose-500/30 transition flex items-center space-x-1.5">
                             <i class="fa-solid fa-triangle-exclamation text-[10px] text-rose-400"></i>
                             <span>Errors</span>
@@ -981,6 +986,7 @@
                                 <option value="applied">Applied (All)</option>
                                 <option value="applied_live">Applied (Live)</option>
                                 <option value="applied_dry_run">Applied (Dry-Run)</option>
+                                <option value="uncertain">Uncertain (Needs Review)</option>
                                 <option value="failed">Failed / Errors</option>
                                 <option value="needs_user_answer">Question Needed</option>
                                 <option value="skipped">Skipped (Excluded / Duplicate)</option>
@@ -2468,6 +2474,12 @@
                     body: JSON.stringify(bodyPayload)
                 });
                 const data = await res.json();
+                if (data.status === 'busy_job' || data.status === 'uncertain' || data.status === 'already_applied') {
+                    statusText.innerText = `${data.status}: ${data.message}`;
+                    document.getElementById('autoapply-status-text').innerText = `Status: ${data.status}`;
+                    alert(data.message);
+                    return;
+                }
 
                 // Format Path Display
                 if (data.path === 'path_1_easy_apply') {
@@ -2501,6 +2513,8 @@
                         </a>
                     `;
                 }
+                await loadPendingQuestions();
+                await loadAppliedJobsHistory(true);
             } catch (err) {
                 alert("Auto-apply execution error: " + err);
                 if (statusText) statusText.innerText = "Error encountered: " + err;
@@ -2871,8 +2885,9 @@
                         }).join('');
                     }
 
-                    // Refresh Ledger History Table
+                    // Refresh Ledger History Table and Screening Questions Action Center immediately
                     await loadAppliedJobsHistory();
+                    await loadPendingQuestions();
                 } else {
                     alert(`Cycle error: ${data.message}`);
                 }
@@ -2932,13 +2947,16 @@
 
         // Single source of truth for classifying ledger entries so KPI counters and table filters never drift
         function classifyLedgerJob(j) {
-            const isFailed = (j.status === 'failed' || j.status === 'error');
-            const isQuestionNeeded = (j.status === 'paused_screening_question' || j.status === 'pending_answer' || j.status === 'needs_user_answer');
-            const isSkipped = (j.status === 'skipped' || j.path === 'already_applied');
-            const isApplied = !isFailed && !isQuestionNeeded && !isSkipped;
+            const rawStatus = String(j.status || '').toLowerCase().trim();
+            const isUncertain = (rawStatus === 'uncertain' || Boolean(j.uncertain));
+            const isFailed = !isUncertain && (rawStatus === 'failed' || rawStatus === 'error');
+            const isQuestionNeeded = !isUncertain && (rawStatus === 'paused_screening_question' || rawStatus === 'pending_answer' || rawStatus === 'needs_user_answer');
+            const isSkipped = !isUncertain && (rawStatus === 'skipped' || j.path === 'already_applied');
+            const isProcessing = !isUncertain && (rawStatus === 'queued' || rawStatus === 'leased' || rawStatus === 'processing');
+            const isApplied = !isUncertain && !isFailed && !isQuestionNeeded && !isSkipped && !isProcessing && (rawStatus === 'applied' || rawStatus === 'submitted');
             const isLiveApplied = isApplied && !j.dry_run;
             const isDryRun = isApplied && Boolean(j.dry_run);
-            return { isFailed, isQuestionNeeded, isSkipped, isApplied, isLiveApplied, isDryRun };
+            return { isUncertain, isFailed, isQuestionNeeded, isSkipped, isProcessing, isApplied, isLiveApplied, isDryRun };
         }
 
         function setQuickFilter(filterKey) {
@@ -2950,6 +2968,7 @@
                 if (filterKey === 'all') statusSelect.value = 'all';
                 else if (filterKey === 'applied_successfully') statusSelect.value = 'applied_live';
                 else if (filterKey === 'dry_run_verified') statusSelect.value = 'applied_dry_run';
+                else if (filterKey === 'uncertain') statusSelect.value = 'uncertain';
                 else if (filterKey === 'pending') statusSelect.value = 'needs_user_answer';
                 else if (filterKey === 'skipped') statusSelect.value = 'skipped';
                 else if (filterKey === 'error') statusSelect.value = 'failed';
@@ -2979,10 +2998,11 @@
                 window.appliedJobsCache = jobs;
 
                 // 1. Calculate KPI Metric Aggregations using the exact same classifier as the table filter
-                let liveApplied = 0, dryRun = 0, skipped = 0, errors = 0, pending = 0;
+                let liveApplied = 0, dryRun = 0, skipped = 0, errors = 0, pending = 0, uncertainCount = 0;
                 for (const j of jobs) {
                     const cls = classifyLedgerJob(j);
-                    if (cls.isLiveApplied) liveApplied++;
+                    if (cls.isUncertain) uncertainCount++;
+                    else if (cls.isLiveApplied) liveApplied++;
                     else if (cls.isDryRun) dryRun++;
                     else if (cls.isSkipped) skipped++;
                     else if (cls.isFailed) errors++;
@@ -3000,6 +3020,7 @@
                 if (document.getElementById('chip-count-all')) document.getElementById('chip-count-all').innerText = total;
                 if (document.getElementById('chip-count-live')) document.getElementById('chip-count-live').innerText = liveApplied;
                 if (document.getElementById('chip-count-dryrun')) document.getElementById('chip-count-dryrun').innerText = dryRun;
+                if (document.getElementById('chip-count-uncertain')) document.getElementById('chip-count-uncertain').innerText = uncertainCount;
                 if (document.getElementById('chip-count-skipped')) document.getElementById('chip-count-skipped').innerText = skipped;
                 if (document.getElementById('chip-count-errors')) document.getElementById('chip-count-errors').innerText = errors;
                 if (document.getElementById('chip-count-pending')) document.getElementById('chip-count-pending').innerText = pending;
@@ -3031,13 +3052,15 @@
                 }
 
                 // Standardized job classification (shared with KPI counters)
-                const { isFailed, isQuestionNeeded, isSkipped, isApplied, isLiveApplied, isDryRun } = classifyLedgerJob(j);
+                const { isUncertain, isFailed, isQuestionNeeded, isSkipped, isApplied, isLiveApplied, isDryRun } = classifyLedgerJob(j);
 
                 // Quick KPI chip filter
                 if (activeQuickFilter === 'applied_successfully') {
                     if (!isLiveApplied) return false;
                 } else if (activeQuickFilter === 'dry_run_verified') {
                     if (!isDryRun) return false;
+                } else if (activeQuickFilter === 'uncertain') {
+                    if (!isUncertain) return false;
                 } else if (activeQuickFilter === 'pending') {
                     if (!isQuestionNeeded) return false;
                 } else if (activeQuickFilter === 'skipped') {
@@ -3051,6 +3074,7 @@
                     if (statusFilter === 'applied' && !isApplied) return false;
                     if (statusFilter === 'applied_live' && !isLiveApplied) return false;
                     if (statusFilter === 'applied_dry_run' && !isDryRun) return false;
+                    if (statusFilter === 'uncertain' && !isUncertain) return false;
                     if (statusFilter === 'failed' && !isFailed) return false;
                     if (statusFilter === 'needs_user_answer' && !isQuestionNeeded) return false;
                     if (statusFilter === 'skipped' && !isSkipped) return false;
@@ -3139,25 +3163,34 @@
                 }
 
                 // Status styling & label
-                const isFailed = (j.status === 'failed' || j.status === 'error');
+                const clsRow = classifyLedgerJob(j);
+                const isFailed = clsRow.isFailed;
                 let statusLabel = 'Applied';
                 let statusBadge = 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold';
                 let statusTitleAttr = '';
 
-                if (isFailed) {
+                if (clsRow.isUncertain) {
+                    statusLabel = 'Uncertain';
+                    statusBadge = 'bg-orange-500/20 text-orange-300 border border-orange-500/40 font-semibold cursor-help';
+                    const uncText = j.message || j.error_message || 'Submission could not be verified; review portal before retrying.';
+                    statusTitleAttr = `title="${uncText.replace(/"/g, '&quot;')}"`;
+                } else if (isFailed) {
                     statusLabel = 'Failed';
                     statusBadge = 'bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold cursor-help';
                     const errText = j.message || j.error_message || 'Application failed or blocked';
                     statusTitleAttr = `title="${errText.replace(/"/g, '&quot;')}"`;
-                } else if (j.status === 'paused_screening_question' || j.status === 'pending_answer') {
+                } else if (clsRow.isQuestionNeeded) {
                     statusLabel = 'Action Required';
                     statusBadge = 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-semibold';
-                } else if (j.status === 'skipped') {
+                } else if (clsRow.isSkipped) {
                     statusLabel = 'Skipped (Ledger)';
                     statusBadge = 'bg-slate-800 text-slate-400 border border-slate-700';
-                } else {
+                } else if (clsRow.isApplied) {
                     statusLabel = 'Applied';
                     statusBadge = 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold';
+                } else {
+                    statusLabel = j.status || 'Unknown';
+                    statusBadge = 'bg-slate-800 text-slate-300 border border-slate-700';
                 }
 
                 // Portal Source badge
@@ -3232,6 +3265,14 @@
                                         <i class="fa-solid fa-circle-info text-xs"></i>
                                     </span>
                                 ` : ''}
+                                ${clsRow.isUncertain ? `
+                                    <button type="button" onclick="reconcileUncertainJob('${j.job_id}', 'mark_applied')" class="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold transition" title="Confirm you verified this application on the portal">
+                                        Confirm Applied
+                                    </button>
+                                    <button type="button" onclick="reconcileUncertainJob('${j.job_id}', 'mark_failed')" class="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-[10px] font-semibold transition" title="Mark failed so it can be retried">
+                                        Allow Retry
+                                    </button>
+                                ` : ''}
                                 <button type="button" onclick="deleteSingleJob('${j.job_id}', '${(j.title || '').replace(/'/g, "\\'")}', '${(j.company || '').replace(/'/g, "\\'")}')" class="p-1 px-2 rounded-lg bg-slate-800 hover:bg-rose-900/50 text-slate-500 hover:text-rose-400 border border-slate-700 hover:border-rose-700/50 transition text-[11px]" title="Delete job from ledger">
                                     <i class="fa-solid fa-trash-can"></i>
                                 </button>
@@ -3241,6 +3282,29 @@
                 `;
             }).join('');
             updateSelectedJobsCount();
+        }
+
+        async function reconcileUncertainJob(jobId, resolution) {
+            const promptText = resolution === 'mark_applied'
+                ? `Confirm that you verified job ${jobId} was actually submitted on the portal?`
+                : `Mark job ${jobId} as Failed so it can be retried? (Only do this if you verified it was NOT submitted.)`;
+            if (!confirm(promptText)) return;
+            try {
+                const res = await fetch('/api/jobs/reconcile', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ job_id: jobId, resolution })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert(data.message || 'Could not reconcile job.');
+                    return;
+                }
+                await loadAppliedJobsHistory();
+                await loadPendingQuestions();
+            } catch (err) {
+                alert(`Network error reconciling job: ${err}`);
+            }
         }
 
         function updateSelectedJobsCount() {
@@ -3270,6 +3334,29 @@
             const boxes = document.querySelectorAll('.ledger-job-checkbox');
             boxes.forEach(cb => { cb.checked = checked; });
             updateSelectedJobsCount();
+        }
+
+        async function reconcileUncertainJob(jobId, resolution) {
+            const promptText = resolution === 'mark_applied'
+                ? `Confirm that you verified job ${jobId} was actually submitted on the portal?`
+                : `Mark job ${jobId} as Failed so it can be retried? (Only do this if you verified it was NOT submitted.)`;
+            if (!confirm(promptText)) return;
+            try {
+                const res = await fetch('/api/jobs/reconcile', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ job_id: jobId, resolution })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert(data.message || 'Could not reconcile job.');
+                    return;
+                }
+                await loadAppliedJobsHistory();
+                await loadPendingQuestions();
+            } catch (err) {
+                alert(`Network error reconciling job: ${err}`);
+            }
         }
 
         async function deleteSingleJob(jobId, title, company) {
@@ -3452,6 +3539,7 @@
                         badge.innerText = "0 Paused";
                     }
                     if (subtitle) subtitle.innerText = "All screening questions answered. Candidate Profile Q&A Bank is 100% up to date.";
+                    delete list.dataset.renderedSignature;
                     list.innerHTML = `
                         <div class="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80 flex items-center justify-between text-xs">
                             <div class="flex items-center space-x-3">
@@ -3477,6 +3565,22 @@
                 }
                 if (subtitle) subtitle.innerText = "Provide answers below. They will be saved to your profile and the applications will be immediately completed.";
 
+                const signature = JSON.stringify(questions.map(q => [q.job_id, q.question, q.choices || []]));
+                if (list.dataset.renderedSignature === signature && list.querySelector('input[id^="answer-input-"]')) {
+                    return;
+                }
+
+                // Preserve any in-progress typed answers and focus before re-rendering
+                const drafts = {};
+                list.querySelectorAll('input[id^="answer-input-"]').forEach(el => {
+                    if (el.value) drafts[el.id] = el.value;
+                });
+                const activeEl = document.activeElement;
+                const activeId = (activeEl && list.contains(activeEl) && activeEl.id) ? activeEl.id : null;
+                const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+                const selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+
+                list.dataset.renderedSignature = signature;
                 list.innerHTML = questions.map(q => {
                     const choicesHtml = (q.choices && q.choices.length > 0)
                         ? `<div class="flex flex-wrap gap-1.5 pt-1">
@@ -3523,6 +3627,20 @@
                         </div>
                     `;
                 }).join('');
+
+                Object.entries(drafts).forEach(([id, val]) => {
+                    const inputEl = document.getElementById(id);
+                    if (inputEl) inputEl.value = val;
+                });
+                if (activeId) {
+                    const focusEl = document.getElementById(activeId);
+                    if (focusEl) {
+                        focusEl.focus();
+                        if (selStart !== null && selEnd !== null && typeof focusEl.setSelectionRange === 'function') {
+                            focusEl.setSelectionRange(selStart, selEnd);
+                        }
+                    }
+                }
             } catch (err) {
                 console.error("Error loading pending questions:", err);
             }
@@ -3554,10 +3672,25 @@
                 });
                 const data = await res.json();
                 if (data.status === 'resolved_and_applied') {
-                    alert(`✅ Answer saved to Profile Repository! Re-applied to job.\nResult: ${data.application_result?.message || 'Completed'}`);
+                    const appStatus = data.application_result?.status || '';
+                    const isUncertain = Boolean(data.application_result?.uncertain) || appStatus === 'uncertain';
+                    const appMsg = data.application_result?.message || 'Completed';
+                    if (isUncertain) {
+                        alert(`⚠️ Answer saved to Profile Repository, but submission could not be verified.\nResult: ${appMsg}`);
+                    } else if (appStatus === 'failed' || appStatus === 'error') {
+                        alert(`⚠️ Answer saved to Profile Repository, but re-apply did not submit.\nResult: ${appMsg}`);
+                    } else {
+                        alert(`✅ Answer saved to Profile Repository! Re-applied to job.\nResult: ${appMsg}`);
+                    }
                     await loadPendingQuestions();
                     await loadAppliedJobsHistory();
                     await loadCandidateProfile();
+                } else if (data.status === 'already_applied') {
+                    alert(data.message);
+                    await loadPendingQuestions();
+                    await loadAppliedJobsHistory();
+                } else if (data.status === 'busy_job' || data.status === 'uncertain') {
+                    alert(data.message);
                 } else {
                     alert(`Error: ${data.message}`);
                 }
