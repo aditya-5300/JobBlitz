@@ -60,11 +60,14 @@ enforce_single_process()
 async def _startup_phase2_recovery() -> None:
     """Initialize Phase 2 SQLite schema, reclaim expired job leases, and resume active cron users."""
     from src.core.db.engine import init_db
-    from src.core.db.store import list_active_cron_users, recover_expired_leases
+    from src.core.db.store import list_active_cron_users, recover_abandoned_quota_verify_slots, recover_expired_leases
     init_db()
     recovered = recover_expired_leases()
     if recovered:
         logger.info(f"[PHASE2-RECOVERY] Reclaimed {recovered} expired job lease(s) on startup.")
+    recovered_slots = recover_abandoned_quota_verify_slots()
+    if recovered_slots:
+        logger.info(f"[PHASE2-RECOVERY] Cleared {recovered_slots} abandoned quota verification slot(s) on startup.")
     try:
         active_crons = list_active_cron_users()
         for row in active_crons:
@@ -881,49 +884,65 @@ class DeleteJobsRequest(BaseModel):
     job_ids: List[str]
 
 
-def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, List[str], int]:
-    """Remove given job IDs atomically from Phase 2 SQLite store, job_queue, and JSON mirrors."""
-    from src.core.db.store import delete_applications, load_applications
+def _remove_jobs_from_ledger_files(job_ids_to_delete: List[str]) -> Tuple[int, List[str], int, Dict[str, str]]:
+    """Remove non-protected job IDs atomically from Phase 2 SQLite store, job_queue, and JSON mirrors."""
+    from src.core.db.store import delete_applications_guarded, load_applications
     from src.core.json_store import get_path_lock, read_json, write_json_atomic
     from src.core.user_context import user_id
     uid = user_id()
-    db_deleted = delete_applications(uid, job_ids_to_delete)
+    guard_res = delete_applications_guarded(uid, job_ids_to_delete)
+    db_deleted = list(guard_res.get("deleted_ids") or [])
+    protected = dict(guard_res.get("protected") or {})
     primary_file = settings.DATA_DIR / 'applied_jobs.json'
 
     deleted_set = set(db_deleted)
-    with get_path_lock(primary_file):
-        current_ledger = read_json(primary_file, default={})
-        if not isinstance(current_ledger, dict):
-            current_ledger = {}
-        for jid in job_ids_to_delete:
-            if jid in current_ledger:
-                del current_ledger[jid]
-                deleted_set.add(jid)
-        write_json_atomic(primary_file, current_ledger, indent=2)
+    allowed_targets = [str(j) for j in job_ids_to_delete if str(j) not in protected]
+    if allowed_targets:
+        with get_path_lock(primary_file):
+            current_ledger = read_json(primary_file, default={})
+            if not isinstance(current_ledger, dict):
+                current_ledger = {}
+            for jid in allowed_targets:
+                if jid in current_ledger:
+                    del current_ledger[jid]
+                    deleted_set.add(jid)
+            write_json_atomic(primary_file, current_ledger, indent=2)
 
-    for backup_file in settings.DATA_DIR.glob("*_applied_jobs.json"):
-        try:
-            with get_path_lock(backup_file):
-                backup_data = read_json(backup_file, default={})
-                if isinstance(backup_data, dict):
-                    for jid in job_ids_to_delete:
-                        backup_data.pop(jid, None)
-                    write_json_atomic(backup_file, backup_data, indent=2)
-        except Exception:
-            logger.warning(f"Could not clean backup ledger {backup_file.name}")
+        for backup_file in settings.DATA_DIR.glob("*_applied_jobs.json"):
+            try:
+                with get_path_lock(backup_file):
+                    backup_data = read_json(backup_file, default={})
+                    if isinstance(backup_data, dict):
+                        for jid in allowed_targets:
+                            backup_data.pop(jid, None)
+                        write_json_atomic(backup_file, backup_data, indent=2)
+            except Exception:
+                logger.warning(f"Could not clean backup ledger {backup_file.name}")
 
     remaining_count = len(load_applications(uid))
     deleted_ids = list(deleted_set)
-    return len(deleted_ids), deleted_ids, remaining_count
+    return len(deleted_ids), deleted_ids, remaining_count, protected
 
 
 @app.delete("/api/jobs/applied/{job_id}")
 @app.delete("/api/applied-jobs/{job_id}")
 @app.delete("/api/naukri/applied-jobs/{job_id}")
 async def delete_single_applied_job(job_id: str):
-    """Delete a single job entry from the applied jobs ledger."""
+    """Delete a single non-protected job entry from the applied jobs ledger."""
     logger.info(f"API Route: DELETE /api/jobs/applied/{job_id}")
-    count, deleted, remaining = _remove_jobs_from_ledger_files([job_id])
+    count, deleted, remaining, protected = _remove_jobs_from_ledger_files([job_id])
+    if job_id in protected:
+        reason = protected[job_id]
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "protected",
+                "message": f"Job '{job_id}' is protected ({reason}) and cannot be deleted.",
+                "protected": protected,
+                "deleted_count": 0,
+                "remaining_count": remaining,
+            },
+        )
     if count == 0:
         return JSONResponse(status_code=404, content={"status": "not_found", "message": f"Job '{job_id}' not found in ledger."})
     return {
@@ -939,16 +958,21 @@ async def delete_single_applied_job(job_id: str):
 @app.post("/api/applied-jobs/delete")
 @app.post("/api/jobs/delete")
 async def delete_bulk_applied_jobs(req: DeleteJobsRequest):
-    """Delete multiple job entries from the applied jobs ledger."""
+    """Delete multiple non-protected job entries from the applied jobs ledger."""
     logger.info(f"API Route: POST /api/jobs/applied/delete | Request to delete {len(req.job_ids)} jobs")
     if not req.job_ids:
-        return {"status": "success", "message": "No job IDs provided.", "deleted_count": 0, "deleted_ids": [], "remaining_count": 0}
-    count, deleted, remaining = _remove_jobs_from_ledger_files(req.job_ids)
+        return {"status": "success", "message": "No job IDs provided.", "deleted_count": 0, "deleted_ids": [], "protected_count": 0, "protected": {}, "remaining_count": 0}
+    count, deleted, remaining, protected = _remove_jobs_from_ledger_files(req.job_ids)
+    msg = f"Deleted {count} job(s) from ledger."
+    if protected:
+        msg += f" Protected {len(protected)} record(s) from deletion."
     return {
         "status": "success",
-        "message": f"Deleted {count} job(s) from ledger.",
+        "message": msg,
         "deleted_count": count,
         "deleted_ids": deleted,
+        "protected_count": len(protected),
+        "protected": protected,
         "remaining_count": remaining,
     }
 
@@ -981,9 +1005,29 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
 
     retried_results = []
     import uuid as _uuid
-    from src.core.db.store import claim_specific_job, complete_job_lease, upsert_application
+    from src.core.db.store import (
+        claim_specific_job,
+        complete_job_lease,
+        load_portal_quota_state,
+        mark_portal_quota_notified,
+        set_portal_quota_blocked,
+        upsert_application,
+    )
     from src.core.user_context import user_id as _user_id
     uid = _user_id()
+    if not dry_run:
+        q_state = load_portal_quota_state(uid, "naukri")
+        if q_state.get("blocked"):
+            if not q_state.get("notified"):
+                logger.warning(f"[RETRY-FAILED] Naukri daily quota blocked for {uid}: {q_state.get('message')}")
+                mark_portal_quota_notified(uid, "naukri")
+            return {
+                "status": "quota_blocked",
+                "quota_blocked": True,
+                "message": q_state.get("message") or "Naukri daily application quota is currently blocked.",
+                "retried_count": 0,
+                "jobs_retried": [],
+            }
     worker_id = f"retry_failed:{_uuid.uuid4().hex[:8]}"
 
     for job in failed_jobs:
@@ -1066,6 +1110,31 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
             )
 
             res_status = res.get("status", "applied")
+            if res.get("quota_blocked") or res_status == "quota_blocked":
+                set_portal_quota_blocked(
+                    uid,
+                    portal,
+                    reason=str(res.get("error_type") or "daily_quota_expired"),
+                    workflow="retry_failed",
+                    message=str(res.get("message") or "Naukri daily application quota exhausted."),
+                )
+                complete_job_lease(
+                    uid,
+                    claim["queue_id"],
+                    worker_id,
+                    "queued",
+                    error_message=str(res.get("message") or "Deferred on Naukri daily quota limit."),
+                    requeue_on_shutdown=True,
+                )
+                retried_results.append({
+                    "job_id": job_id,
+                    "title": job.get("title"),
+                    "company": job.get("company"),
+                    "portal": portal,
+                    "result": res,
+                    "status": "quota_blocked",
+                })
+                break
             if res_status in ["failed", "error"]:
                 final_status = "failed"
                 err_msg = res.get("message") or "Application failed"
@@ -1345,6 +1414,12 @@ async def run_cron_now_api(dry_run: bool = False, portals: str = "naukri"):
     logger.info(f"API Route: POST /api/cron/run-now | Executing immediate cycle (dry_run={dry_run}, portals={portals_list})")
     try:
         summary = await hourly_cron_service.run_single_cycle(dry_run=dry_run, portals=portals_list)
+        if summary.get("status") == "skipped_overlap":
+            return {
+                "status": "skipped_overlap",
+                "message": "Previous autopilot cycle is still in progress; skipped duplicate email digest.",
+                "summary": summary,
+            }
         await hourly_cron_service._send_email_report(summary)
         return {
             "status": "success",
@@ -1354,6 +1429,210 @@ async def run_cron_now_api(dry_run: bool = False, portals: str = "naukri"):
     except Exception as e:
         logger.error(f"Error in manual cron run: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+class QuotaVerifyRequest(BaseModel):
+    operator_authorized: bool = False
+    probe_url: Optional[str] = None
+    allow_single_live_probe: bool = False
+
+
+def _validate_naukri_probe_url(raw_url: Optional[str]) -> Tuple[bool, Optional[str], Optional[str], str]:
+    """Validate strict HTTPS Naukri job-listing URL and extract canonical job_id."""
+    import re as _re
+    from urllib.parse import urlparse as _urlparse
+
+    url_s = str(raw_url or "").strip()
+    if not url_s:
+        return False, None, None, "A target Naukri job-listing URL is required for supervised live verification."
+    parsed = _urlparse(url_s)
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False, None, None, "Probe URL must be a clean HTTPS Naukri job-listing URL."
+    host = (parsed.hostname or "").lower()
+    if host not in ("www.naukri.com", "naukri.com"):
+        return False, None, None, f"Unsupported probe host '{host}'; only naukri.com job listings are permitted."
+    if not parsed.path.lower().startswith("/job-listings-"):
+        return False, None, None, "Probe URL path must point to a Naukri /job-listings-... page."
+    nums = _re.findall(r"\d{6,}", parsed.path)
+    if not nums:
+        return False, None, None, "Probe URL does not contain a valid canonical Naukri job ID."
+    return True, url_s, nums[-1], "ok"
+
+
+@app.post("/api/naukri/quota/verify")
+async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
+    """Verify live Naukri quota availability via the shared leased pipeline with explicit authorization."""
+    from src.automation.apply_cycle_helper import execute_leased_apply_cycle, filter_unapplied_jobs
+    from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+    from src.automation.naukri_scraper import NaukriJobScraper
+    from src.automation.submission_state import ATTEMPT_CONFIRMED, classify_attempt_state
+    from src.core.db.store import (
+        acquire_quota_verify_slot,
+        classify_job_block_status,
+        clear_portal_quota_blocked,
+        load_applications,
+        load_portal_quota_state,
+        release_quota_verify_slot,
+    )
+    from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
+    from src.core.user_context import user_id as _user_id
+
+    uid = _user_id()
+    body = req or QuotaVerifyRequest()
+    if is_shutting_down():
+        return JSONResponse(status_code=503, content={"status": "shutdown", "quota_blocked": True, "message": "Server is shutting down."})
+    if not body.operator_authorized:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "status": "blocked",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "message": "Explicit operator authorization is required before verifying or clearing Naukri quota-blocked state.",
+            },
+        )
+
+    if not body.allow_single_live_probe:
+        try:
+            eng = NaukriAutoApplyEngine(headless=True, dry_run=True)
+            probe = await safe_playwright_exec(
+                eng.verify_quota_available,
+                body.probe_url,
+                operator_authorized=True,
+            )
+            return {
+                "status": "blocked",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "verified": bool(probe.get("verified", False)),
+                "message": probe.get("message"),
+            }
+        except Exception as e:
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    ok_url, norm_url, canonical_jid, url_err = _validate_naukri_probe_url(body.probe_url)
+    if not ok_url or not norm_url or not canonical_jid:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "invalid_url",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "message": url_err,
+            },
+        )
+
+    scraper = NaukriJobScraper(headless=True)
+    ledger = scraper.load_applied_ledger()
+    candidate = {"job_id": canonical_jid, "url": norm_url, "title": f"Quota Probe {canonical_jid}", "company": "Naukri", "location": ""}
+    eligible, _, _ = filter_unapplied_jobs([candidate], ledger, dry_run=False, excluded_companies=None, portal_label="Naukri")
+    if not eligible:
+        block_status, block_msg = classify_job_block_status(uid, canonical_jid, dry_run=False)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": block_status,
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "message": block_msg or f"Job '{canonical_jid}' is not eligible for live verification.",
+            },
+        )
+    block_status, block_msg = classify_job_block_status(uid, canonical_jid, dry_run=False)
+    if block_status != "busy_job":
+        # Check if an active lease/block exists only when classify reports busy/uncertain/already_applied
+        pass
+    from src.core.db.store import list_queue_items
+    active_leased = any(
+        q.get("job_id") == canonical_jid and q.get("status") == "leased"
+        for q in list_queue_items(uid, statuses=("leased",))
+    )
+    if active_leased:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "busy_job",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "message": "Target job is currently leased by another workflow.",
+            },
+        )
+
+    slot = acquire_quota_verify_slot(uid, "naukri")
+    if slot is None:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "verify_in_progress",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "message": "Another supervised quota verification is already in progress for this account.",
+            },
+        )
+    expected_gen, expected_blocked_at, verify_owner = slot
+
+    register_active_worker()
+    try:
+        async def _run_supervised_probe() -> Dict[str, Any]:
+            eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+
+            async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
+                return await eng.apply_to_job(job_url=job["url"], location=job.get("location", ""), dry_run=False)
+
+            results, _ = await execute_leased_apply_cycle(
+                apply_queue=[eligible[0]],
+                ledger=ledger,
+                portal="naukri",
+                source_workflow="quota_verify",
+                dry_run=False,
+                excluded_companies=None,
+                apply_fn=_apply_one,
+                record_fn=scraper._record_ledger_entry,
+                delay_seconds=0.0,
+                portal_label="Naukri",
+                bypass_quota_guard=True,
+            )
+            return {"results": results}
+
+        probe_out = await safe_playwright_exec(_run_supervised_probe)
+        results = probe_out.get("results") or []
+        res = (results[0].get("result") if results else None) or {}
+        app_rec = load_applications(uid).get(canonical_jid) or {}
+        confirmed = (
+            res.get("status") == "applied"
+            and not res.get("uncertain")
+            and classify_attempt_state(res) == ATTEMPT_CONFIRMED
+            and app_rec.get("status") == "applied"
+            and not bool(app_rec.get("dry_run", True))
+        )
+        if confirmed:
+            cleared = clear_portal_quota_blocked(
+                uid,
+                "naukri",
+                verified_by="supervised_single_probe",
+                expected_generation=expected_gen,
+                expected_blocked_at=expected_blocked_at,
+                owner_id=verify_owner,
+            )
+            if cleared:
+                return {
+                    "status": "available",
+                    "quota_blocked": False,
+                    "job_id": canonical_jid,
+                    "message": "Naukri quota availability confirmed via supervised single-job submission.",
+                }
+            return {
+                "status": "blocked",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "job_id": canonical_jid,
+                "message": "A newer quota restriction was recorded during verification; retaining quota-blocked state.",
+            }
+
+        return {
+            "status": "blocked",
+            "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+            "job_id": canonical_jid,
+            "attempt_status": res.get("status") or "unverified",
+            "message": res.get("message") or "Supervised probe did not yield confirmed submission; retaining quota-blocked state.",
+        }
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")), "message": str(e)})
+    finally:
+        release_quota_verify_slot(uid, "naukri", owner_id=verify_owner)
+        unregister_active_worker()
 
 
 # =============================================================================

@@ -1071,6 +1071,496 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(res_pre["status"], "error")
         self.assertEqual(res_pre["attempt_state"], ATTEMPT_PRE_SUBMISSION)
 
+    def test_20_phase244_quota_detection_shared_stop_and_verify(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.db.store import (
+            clear_portal_quota_blocked,
+            load_portal_quota_state,
+            set_portal_quota_blocked,
+        )
+        from src.automation.pending_questions_manager import PendingQuestionsManager
+        from src.api.main import _execute_retry_failed_jobs
+
+        class _TextEl:
+            def __init__(self, t): self._t = t
+            async def is_visible(self): return True
+            async def inner_text(self): return self._t
+
+        class _QuotaPage:
+            url = "https://www.naukri.com/job-listings-genai-100000000301"
+            async def goto(self, url=None, *a, **kw):
+                if url: self.url = url
+            async def inner_text(self, sel): return "Notice: Your daily quota has been expired."
+            async def screenshot(self, path=None):
+                if path: Path(path).write_bytes(b"PNG")
+            async def query_selector(self, sel):
+                if "h1" in sel or "jd-header-title" in sel: return _TextEl("GenAI Engineer")
+                if "comp-name" in sel or "company-name" in sel: return _TextEl("Acme AI")
+                return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        with (
+            patch("src.automation.naukri_scraper.NaukriJobScraper.check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_check_already_applied", return_value=False),
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FakeFactory(_QuotaPage())),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            q_res = asyncio.run(eng.apply_to_job("https://www.naukri.com/job-listings-genai-100000000301", "Pune", dry_run=False))
+        self.assertEqual(q_res["status"], "quota_blocked")
+        self.assertEqual(q_res["attempt_state"], "pre_submission")
+
+        # Shared stop across execute_leased_apply_cycle, Autopilot, Retry Failed, and Save & Re-Apply
+        upsert_application(self.uid, "q_dry", {"job_id": "q_dry", "status": "applied", "dry_run": True, "path": "path_1_easy_apply", "url": "https://www.naukri.com/q1"}, portal="naukri")
+        enqueue_job(self.uid, "q_dry", dry_run=True, payload={"job_id": "q_dry", "title": "AI", "company": "Co", "url": "https://www.naukri.com/q1"})
+        enqueue_job(self.uid, "q_next", dry_run=True, payload={"job_id": "q_next", "title": "AI2", "company": "Co2", "url": "https://www.naukri.com/q2"})
+        calls = []
+
+        async def _hit_quota(job):
+            calls.append(job["job_id"])
+            return q_res
+
+        ledger = load_applications(self.uid)
+        asyncio.run(
+            execute_leased_apply_cycle(
+                apply_queue=[
+                    {"job_id": "q_dry", "title": "AI", "company": "Co", "url": "https://www.naukri.com/q1"},
+                    {"job_id": "q_next", "title": "AI2", "company": "Co2", "url": "https://www.naukri.com/q2"},
+                ],
+                ledger=ledger,
+                portal="naukri",
+                source_workflow="batch_apply",
+                dry_run=False,
+                excluded_companies=[],
+                apply_fn=_hit_quota,
+                record_fn=lambda jid, entry: ledger,
+                delay_seconds=0,
+            )
+        )
+        self.assertEqual(calls, ["q_dry"])
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+        self.assertEqual(load_applications(self.uid)["q_dry"]["status"], "applied")
+        self.assertEqual(get_queue_summary(self.uid)["queued"], 2)
+
+        scraper = NaukriJobScraper(headless=True)
+        auto_res = asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=5, max_age_days=30, dry_run=False))
+        self.assertEqual(auto_res["status"], "quota_blocked")
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["notified"])
+
+        upsert_application(self.uid, "f_retry", {"job_id": "f_retry", "status": "failed", "dry_run": False, "url": "https://www.naukri.com/fr"}, portal="naukri")
+        retry_res = asyncio.run(_execute_retry_failed_jobs(dry_run=False))
+        self.assertEqual(retry_res["status"], "quota_blocked")
+
+        pm = PendingQuestionsManager()
+        pm.add_pending_question("pq_q", "AI", "Co", "https://www.naukri.com/pq", "Pune", "Notice Period?")
+        reapply_res = asyncio.run(pm.resolve_and_reapply("pq_q", "Notice Period?", "30 days", dry_run=False))
+        self.assertEqual(reapply_res["status"], "quota_blocked")
+
+        # Only verified availability clears quota_blocked
+        with (
+            patch("src.automation.naukri_scraper.NaukriJobScraper.check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FakeFactory(_QuotaPage())),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            still_blocked = asyncio.run(eng.verify_quota_available())
+        self.assertFalse(still_blocked["available"])
+        clear_portal_quota_blocked(self.uid, "naukri", verified_by="test")
+        self.assertFalse(load_portal_quota_state(self.uid, "naukri")["blocked"])
+
+    def test_21_phase244_timeframe_isolation_and_preference_broadening(self):
+        enqueue_job(self.uid, "age_3", dry_run=True, payload={"job_id": "age_3", "title": "GenAI Dev", "company": "Co", "url": "https://www.naukri.com/a3", "location": "Pune", "experience": "5 Yrs", "age_days": 3, "date_unknown": False, "dry_run": True})
+        enqueue_job(self.uid, "age_21", dry_run=True, payload={"job_id": "age_21", "title": "GenAI Lead", "company": "Co2", "url": "https://www.naukri.com/a21", "location": "Pune", "experience": "5 Yrs", "age_days": 21, "date_unknown": False, "dry_run": True})
+        enqueue_job(self.uid, "age_35", dry_run=True, payload={"job_id": "age_35", "title": "GenAI Old", "company": "Co3", "url": "https://www.naukri.com/a35", "location": "Pune", "experience": "5 Yrs", "age_days": 35, "date_unknown": False, "dry_run": True})
+        enqueue_job(self.uid, "loc_mumbai", dry_run=True, payload={"job_id": "loc_mumbai", "title": "GenAI Architect", "company": "Co4", "url": "https://www.naukri.com/am", "location": "Mumbai", "experience": "5 Yrs", "age_days": 2, "date_unknown": False, "dry_run": True})
+
+        scraper = NaukriJobScraper(headless=True)
+        targeted = []
+
+        async def _fake_apply(self_eng, job_url, location="", dry_run=True, **kw):
+            targeted.append(job_url)
+            return {"status": "applied", "path": "path_1_easy_apply", "clicked_apply": True}
+
+        prof_pune = {"experience": {"total_years": 5}, "preferences": {"target_locations": ["Pune"], "keywords": ["GenAI"]}}
+        prof_both = {"experience": {"total_years": 5}, "preferences": {"target_locations": ["Pune", "Mumbai"], "keywords": ["GenAI"]}}
+
+        with (
+            patch.object(scraper, "scrape_recent_jobs", return_value=[]),
+            patch("src.automation.naukri_scraper.ProfileRepository.get_excluded_companies", return_value=[]),
+            patch("src.automation.naukri_scraper.user_keywords", return_value=["GenAI"]),
+            patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", new=_fake_apply),
+        ):
+            with patch("src.automation.naukri_scraper.ProfileRepository.load", return_value=prof_pune):
+                asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=10, max_age_days=7, dry_run=True))
+                self.assertEqual(targeted, ["https://www.naukri.com/a3"])
+                # age_21 remains queued (not expired!), age_35 expired, loc_mumbai deferred
+                q_summary = get_queue_summary(self.uid)
+                self.assertEqual(q_summary["expired"], 1)
+                self.assertEqual(q_summary["queued"], 1)
+                self.assertEqual(q_summary["deferred"], 1)
+
+                # 30d cycle picks up age_21 without rediscovery
+                asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=10, max_age_days=30, dry_run=True))
+                self.assertIn("https://www.naukri.com/a21", targeted)
+
+            # Broadening preferences to include Mumbai re-promotes loc_mumbai automatically
+            with patch("src.automation.naukri_scraper.ProfileRepository.load", return_value=prof_both):
+                asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=10, max_age_days=30, dry_run=True))
+                self.assertIn("https://www.naukri.com/am", targeted)
+
+    def test_22_phase244_recovery_report_and_protected_deletion(self):
+        from src.core.db.store import delete_applications_guarded, mark_queue_items_status
+
+        enqueue_job(self.uid, "exp_7d_bug", dry_run=False, payload={"job_id": "exp_7d_bug", "age_days": 21, "date_unknown": False, "dry_run": False})
+        mark_queue_items_status(self.uid, {"exp_7d_bug": ("expired", "Listing expired in backlog (estimated age 21.1d > 7d limit).")})
+
+        upsert_application(self.uid, "prot_live", {"job_id": "prot_live", "status": "applied", "dry_run": False, "path": "path_1_easy_apply"}, portal="naukri")
+        upsert_application(self.uid, "prot_already", {"job_id": "prot_already", "status": "applied", "dry_run": False, "path": "already_applied"}, portal="naukri")
+        upsert_application(self.uid, "prot_unc", {"job_id": "prot_unc", "status": "uncertain", "uncertain": True, "dry_run": False, "error_message": "Your daily quota has been expired."}, portal="naukri")
+        upsert_application(self.uid, "del_dry", {"job_id": "del_dry", "status": "failed", "dry_run": True, "path": "error"}, portal="naukri")
+
+        rep = generate_historical_reconciliation_report(self.uid)
+        self.assertEqual(rep["incorrectly_expired_within_30d_count"], 1)
+        self.assertEqual(rep["uncertain_quota_banner_count"], 1)
+
+        del_res = delete_applications_guarded(self.uid, ["prot_live", "prot_already", "prot_unc", "del_dry"])
+        self.assertEqual(del_res["deleted_ids"], ["del_dry"])
+        self.assertEqual(set(del_res["protected"].keys()), {"prot_live", "prot_already", "prot_unc"})
+        apps_after = load_applications(self.uid)
+        self.assertIn("prot_live", apps_after)
+        self.assertIn("prot_already", apps_after)
+        self.assertIn("prot_unc", apps_after)
+        self.assertNotIn("del_dry", apps_after)
+
+    def test_23_phase244_overlap_email_suppression_and_dynamic_digest(self):
+        from src.automation.hourly_apply_cron import HourlyApplyCron
+
+        cron = HourlyApplyCron(recipient_email="user@example.com")
+        sent_subjects = []
+
+        class _FakeSMTP:
+            def __init__(self, *a, **kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def login(self, *a): pass
+            def sendmail(self, frm, to, msg_str):
+                for line in msg_str.splitlines():
+                    if line.startswith("Subject:"):
+                        sent_subjects.append(line)
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as rep_td, (
+            patch(
+                "src.automation.hourly_apply_cron.settings",
+                GMAIL_USER_EMAIL="bot@example.com",
+                GMAIL_APP_PASSWORD="mock_pw",
+                FALLBACK_WEBHOOK_URL="",
+                CRON_INTERVAL_SECONDS=3600,
+                CRON_DRY_RUN=True,
+                MAX_JOB_AGE_DAYS=30,
+                REPORTS_DIR=Path(rep_td),
+            )
+        ), (
+            patch("src.automation.hourly_apply_cron.smtplib.SMTP_SSL", side_effect=_FakeSMTP)
+        ), (
+            patch("src.automation.hourly_apply_cron.ProfileRepository.load", return_value={"personal": {"full_name": "Test"}, "preferences": {"target_locations": ["Bengaluru"], "keywords": ["MLOps"]}})
+        ):
+            suppressed = asyncio.run(cron._send_email_report({"status": "skipped_overlap", "jobs_scraped": 0, "jobs_targeted": 0}))
+            self.assertFalse(suppressed)
+            self.assertEqual(sent_subjects, [])
+
+            sent_ok = asyncio.run(cron._send_email_report({
+                "status": "quota_blocked",
+                "quota_blocked": True,
+                "dry_run": False,
+                "max_age_days": 30,
+                "target_location": "Bengaluru",
+                "roles": ["MLOps"],
+                "jobs_scraped": 100,
+                "jobs_targeted": 0,
+                "already_applied_skipped": 12,
+                "applications_executed": [],
+            }))
+            self.assertTrue(sent_ok)
+            self.assertEqual(len(sent_subjects), 1)
+            self.assertIn("LIVE", sent_subjects[0])
+            self.assertIn("Quota-Blocked", sent_subjects[0])
+            self.assertIn("30d", sent_subjects[0])
+
+        html_src = Path("src/api/templates/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("(&le; 20d)...</div>", html_src)
+
+    def test_24_phase244_1_quota_persistence_across_scheduler_and_concurrency(self):
+        import threading
+        from src.core.db.store import (
+            load_cron_state,
+            load_discovery_state,
+            load_portal_quota_state,
+            save_cron_state,
+            save_discovery_state,
+            set_portal_quota_blocked,
+        )
+
+        set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Quota expired")
+        save_discovery_state(self.uid, {"discovered": 120, "feed_cursor": 4})
+        save_cron_state(self.uid, {"is_running": True, "total_cycles": 42, "latest_summary": {"status": "cycle_completed"}})
+
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+        self.assertEqual(load_discovery_state(self.uid)["discovered"], 120)
+        self.assertEqual(load_cron_state(self.uid)["total_cycles"], 42)
+
+        # Concurrent writes across threads preserve both quota_state and discovery_state
+        def _w_cron():
+            save_cron_state(self.uid, {"total_cycles": 43, "latest_summary": {"status": "cycle_completed"}})
+
+        def _w_disc():
+            save_discovery_state(self.uid, {"discovered": 125, "feed_cursor": 5})
+
+        t1 = threading.Thread(target=_w_cron)
+        t2 = threading.Thread(target=_w_disc)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+        self.assertIn(load_discovery_state(self.uid)["discovered"], (120, 125))
+
+    def test_25_phase244_1_quota_verify_requires_auth_and_positive_evidence(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        class _CleanPage:
+            url = "https://www.naukri.com/mnjuser/profile"
+            async def goto(self, url=None, *a, **kw):
+                if url: self.url = url
+            async def inner_text(self, sel): return "Profile Page"
+            async def query_selector(self, sel): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        with (
+            patch("src.automation.naukri_scraper.NaukriJobScraper.check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FakeFactory(_CleanPage())),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            # 1. Missing operator authorization -> blocked/unverified
+            r1 = asyncio.run(eng.verify_quota_available())
+            self.assertFalse(r1["available"])
+            self.assertFalse(r1["verified"])
+
+            # 2. Authorized read-only profile check with NO warning -> STILL does NOT clear or submit
+            r2 = asyncio.run(eng.verify_quota_available(operator_authorized=True))
+            self.assertFalse(r2["available"])
+            self.assertFalse(r2["verified"])
+
+    def test_26_phase244_1_recovery_age_recalculation_and_revalidation(self):
+        from datetime import datetime, timedelta, timezone
+        from src.core.db.engine import get_session
+        from src.core.db.models import JobQueueItem
+        from src.core.db.store import mark_queue_items_status
+
+        enqueue_job(self.uid, "rec_valid", dry_run=False, payload={"job_id": "rec_valid", "title": "GenAI Engineer", "company": "Acme", "url": "https://www.naukri.com/rv", "location": "Pune", "age_days": 10, "date_unknown": False, "dry_run": False})
+        enqueue_job(self.uid, "rec_aged_out", dry_run=False, payload={"job_id": "rec_aged_out", "title": "GenAI Engineer", "company": "Acme", "url": "https://www.naukri.com/rao", "location": "Pune", "age_days": 21, "date_unknown": False, "dry_run": False})
+        enqueue_job(self.uid, "rec_unknown", dry_run=False, payload={"job_id": "rec_unknown", "title": "GenAI Engineer", "company": "Acme", "url": "https://www.naukri.com/ru", "location": "Pune", "date_unknown": True, "dry_run": False})
+        mark_queue_items_status(self.uid, {
+            "rec_valid": ("expired", "Listing expired in backlog (estimated age 10.1d > 7d limit)."),
+            "rec_aged_out": ("expired", "Listing expired in backlog (estimated age 21.1d > 7d limit)."),
+            "rec_unknown": ("expired", "Estimated age 8.0d exceeds 7d limit."),
+        })
+        now_utc = datetime.now(timezone.utc)
+        with get_session(immediate=True) as s:
+            for jid, days_ago in (("rec_valid", 5), ("rec_aged_out", 12), ("rec_unknown", 2)):
+                row = s.query(JobQueueItem).filter(JobQueueItem.user_id == self.uid, JobQueueItem.job_id == jid).one()
+                row.created_at = now_utc - timedelta(days=days_ago)
+
+        with (
+            patch("src.core.profile_repository.ProfileRepository.load", return_value={"preferences": {"target_locations": ["Pune"], "keywords": ["GenAI"]}}),
+            patch("src.core.profile_repository.ProfileRepository.get_excluded_companies", return_value=[]),
+            patch("src.core.search_preferences.keywords", return_value=["GenAI"]),
+        ):
+            rep = generate_historical_reconciliation_report(self.uid)
+        self.assertEqual(rep["incorrectly_expired_within_30d_count"], 2)
+        self.assertEqual(rep["currently_recoverable_within_30d_count"], 1)
+        self.assertEqual(rep["aged_out_over_30d_count"], 1)
+        self.assertEqual(rep["unknown_age_expired_count"], 1)
+        self.assertEqual(rep["recovery_candidates"]["requeue_expired_within_30d"], 1)
+
+    def test_27_phase244_2_quota_verify_url_auth_dedup_lease_and_shutdown(self):
+        from src.api.main import QuotaVerifyRequest, verify_naukri_quota_api
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.db.store import claim_specific_job, load_portal_quota_state, set_portal_quota_blocked
+
+        set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Blocked")
+
+        # 1. Unauthorized -> 403
+        r_unauth = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=False, probe_url="https://www.naukri.com/job-listings-genai-100000000401", allow_single_live_probe=True)))
+        self.assertEqual(r_unauth.status_code, 403)
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+
+        # 2. Arbitrary / non-HTTPS / non-listing URLs -> 400
+        for bad_url in (
+            "",
+            "http://www.naukri.com/job-listings-genai-100000000401",
+            "https://evil.example.com/job-listings-genai-100000000401",
+            "https://www.naukri.com/mnjuser/profile",
+            "https://www.naukri.com/job-listings-no-id",
+        ):
+            r_bad = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url=bad_url, allow_single_live_probe=True)))
+            self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_url}")
+
+        # 3. Redirect off Naukri domain before Apply -> pre_submission failure
+        class _RedirPage:
+            url = "https://evil.example.com/phish"
+            async def goto(self, *a, **kw): return None
+            async def inner_text(self, sel): return "Login"
+            async def screenshot(self, path=None): pass
+            async def query_selector(self, sel): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        with (
+            patch("src.automation.naukri_scraper.NaukriJobScraper.check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FakeFactory(_RedirPage())),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            r_redir = asyncio.run(eng.apply_to_job("https://www.naukri.com/job-listings-genai-100000000402", "Pune", dry_run=False))
+        self.assertEqual(r_redir["error_type"], "redirect_mismatch")
+        self.assertEqual(r_redir["attempt_state"], "pre_submission")
+
+        # 4. Confirmed-live, uncertain, and actively leased target jobs -> 409
+        upsert_application(self.uid, "100000000403", {"job_id": "100000000403", "status": "applied", "dry_run": False, "url": "https://www.naukri.com/job-listings-genai-100000000403"}, portal="naukri")
+        upsert_application(self.uid, "100000000404", {"job_id": "100000000404", "status": "uncertain", "uncertain": True, "dry_run": False, "url": "https://www.naukri.com/job-listings-genai-100000000404"}, portal="naukri")
+        enqueue_job(self.uid, "100000000405", dry_run=False, payload={"job_id": "100000000405", "url": "https://www.naukri.com/job-listings-genai-100000000405", "dry_run": False})
+        claim_specific_job(self.uid, "100000000405", worker_id="other:1", lease_seconds=300, dry_run=False)
+        for jid in ("100000000403", "100000000404", "100000000405"):
+            r_dup = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url=f"https://www.naukri.com/job-listings-genai-{jid}", allow_single_live_probe=True)))
+            self.assertEqual(r_dup.status_code, 409)
+
+        # 5. Shutdown active -> 503
+        mark_shutting_down()
+        try:
+            r_shut = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url="https://www.naukri.com/job-listings-genai-100000000406", allow_single_live_probe=True)))
+            self.assertEqual(r_shut.status_code, 503)
+        finally:
+            reset_shutdown_flag()
+
+    def test_28_phase244_2_quota_verify_concurrent_slot_and_ordinary_workflow_block(self):
+        from src.api.main import QuotaVerifyRequest, _execute_retry_failed_jobs, verify_naukri_quota_api
+        from src.automation.pending_questions_manager import PendingQuestionsManager
+        from src.core.db.store import acquire_quota_verify_slot, release_quota_verify_slot, set_portal_quota_blocked
+
+        set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Blocked")
+        slot = acquire_quota_verify_slot(self.uid, "naukri")
+        self.assertIsNotNone(slot)
+        try:
+            # Concurrent verification attempt -> 409 verify_in_progress
+            r_conc = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url="https://www.naukri.com/job-listings-genai-100000000410", allow_single_live_probe=True)))
+            self.assertEqual(r_conc.status_code, 409)
+
+            # Ordinary workflows remain blocked while verification slot is active
+            scraper = NaukriJobScraper(headless=True)
+            self.assertEqual(asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=5, max_age_days=30, dry_run=False))["status"], "quota_blocked")
+            upsert_application(self.uid, "f_blk", {"job_id": "f_blk", "status": "failed", "dry_run": False, "url": "https://www.naukri.com/job-listings-genai-100000000411"}, portal="naukri")
+            self.assertEqual(asyncio.run(_execute_retry_failed_jobs(dry_run=False))["status"], "quota_blocked")
+            pm = PendingQuestionsManager()
+            pm.add_pending_question("pq_blk", "AI", "Co", "https://www.naukri.com/job-listings-genai-100000000412", "Pune", "CTC?")
+            self.assertEqual(asyncio.run(pm.resolve_and_reapply("pq_blk", "CTC?", "20", dry_run=False))["status"], "quota_blocked")
+        finally:
+            release_quota_verify_slot(self.uid, "naukri")
+
+    def test_29_phase244_2_quota_verify_leased_persistence_and_stale_generation(self):
+        from src.api.main import QuotaVerifyRequest, verify_naukri_quota_api
+        from src.core.db.store import clear_portal_quota_blocked, load_portal_quota_state, set_portal_quota_blocked
+
+        async def _passthrough_exec(coro_fn, *a, **kw):
+            return await coro_fn(*a, **kw)
+
+        # 1. Uncertain probe outcome persists 'uncertain' and retains quota_blocked=True
+        set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Blocked")
+        with (
+            patch("src.api.main.safe_playwright_exec", side_effect=_passthrough_exec),
+            patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", return_value={"status": "uncertain", "uncertain": True, "clicked_apply": True, "attempt_state": "submission_attempted", "path": "path_1_easy_apply", "message": "Unconfirmed"}),
+        ):
+            r_unc = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url="https://www.naukri.com/job-listings-genai-100000000420", allow_single_live_probe=True)))
+        self.assertTrue(r_unc["quota_blocked"])
+        self.assertEqual(load_applications(self.uid)["100000000420"]["status"], "uncertain")
+
+        # 2. Stale probe (newer set_portal_quota_blocked bumped generation mid-flight) CANNOT clear quota
+        q_before = set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Gen 1")
+        q_newer = set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="autopilot", message="Gen 2")
+        self.assertFalse(clear_portal_quota_blocked(self.uid, "naukri", verified_by="stale", expected_generation=q_before["generation"], expected_blocked_at=q_before["blocked_at"]))
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+
+        # 3. Fresh confirmed applied outcome persists to ledger & clears matching generation
+        with (
+            patch("src.api.main.safe_playwright_exec", side_effect=_passthrough_exec),
+            patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", return_value={"status": "applied", "clicked_apply": True, "attempt_state": "confirmed", "path": "path_1_easy_apply", "message": "Applied"}),
+        ):
+            r_ok = asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url="https://www.naukri.com/job-listings-genai-100000000421", allow_single_live_probe=True)))
+        self.assertEqual(r_ok["status"], "available")
+        self.assertFalse(r_ok["quota_blocked"])
+        self.assertFalse(load_portal_quota_state(self.uid, "naukri")["blocked"])
+        self.assertEqual(load_applications(self.uid)["100000000421"]["status"], "applied")
+        self.assertFalse(load_applications(self.uid)["100000000421"]["dry_run"])
+
+    def test_30_phase244_3_quota_slot_restart_recovery_and_stale_owner(self):
+        from src.api.main import QuotaVerifyRequest, _startup_phase2_recovery, verify_naukri_quota_api
+        from src.core.db.store import (
+            acquire_quota_verify_slot,
+            load_portal_quota_state,
+            mark_portal_quota_notified,
+            recover_abandoned_quota_verify_slots,
+            release_quota_verify_slot,
+            set_portal_quota_blocked,
+        )
+
+        # 1. Active-worker protection: recover_abandoned_quota_verify_slots refuses to clear while worker runs
+        q_init = set_portal_quota_blocked(self.uid, "naukri", reason="daily_quota_expired", workflow="batch_apply", message="Quota")
+        mark_portal_quota_notified(self.uid, "naukri")
+        slot1 = acquire_quota_verify_slot(self.uid, "naukri")
+        self.assertIsNotNone(slot1)
+        _, _, owner1 = slot1
+
+        register_active_worker()
+        try:
+            self.assertEqual(recover_abandoned_quota_verify_slots(), 0)
+            self.assertTrue(load_portal_quota_state(self.uid, "naukri")["verify_in_progress"])
+        finally:
+            unregister_active_worker()
+
+        # 2. Startup recovery clears abandoned slot while preserving blocked/generation/blocked_at/notified
+        with patch("src.core.db.store.list_active_cron_users", return_value=[]):
+            asyncio.run(_startup_phase2_recovery())
+        after = load_portal_quota_state(self.uid, "naukri")
+        self.assertFalse(after["verify_in_progress"])
+        self.assertTrue(after["blocked"])
+        self.assertEqual(after["generation"], q_init["generation"])
+        self.assertEqual(after["blocked_at"], q_init["blocked_at"])
+        self.assertTrue(after["notified"])
+
+        # 3. Slot reacquisition + stale-owner cleanup protection
+        slot2 = acquire_quota_verify_slot(self.uid, "naukri")
+        self.assertIsNotNone(slot2)
+        _, _, owner2 = slot2
+        self.assertNotEqual(owner1, owner2)
+        self.assertFalse(release_quota_verify_slot(self.uid, "naukri", owner_id=owner1))
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["verify_in_progress"])
+        self.assertTrue(release_quota_verify_slot(self.uid, "naukri", owner_id=owner2))
+        self.assertFalse(load_portal_quota_state(self.uid, "naukri")["verify_in_progress"])
+
+        # 4. Interrupted verification (CancelledError) keeps job uncertain, retains quota_blocked, releases slot
+        async def _cancel_exec(coro_fn, *a, **kw):
+            return await coro_fn(*a, **kw)
+
+        with (
+            patch("src.api.main.safe_playwright_exec", side_effect=_cancel_exec),
+            patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", side_effect=asyncio.CancelledError()),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(verify_naukri_quota_api(QuotaVerifyRequest(operator_authorized=True, probe_url="https://www.naukri.com/job-listings-genai-100000000430", allow_single_live_probe=True)))
+        self.assertTrue(load_portal_quota_state(self.uid, "naukri")["blocked"])
+        self.assertFalse(load_portal_quota_state(self.uid, "naukri")["verify_in_progress"])
+        self.assertEqual(load_applications(self.uid)["100000000430"]["status"], "uncertain")
+
 
 if __name__ == "__main__":
     unittest.main()

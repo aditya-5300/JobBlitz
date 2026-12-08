@@ -5,7 +5,14 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import uuid
 
-from src.core.db.store import claim_specific_job, complete_job_lease, enqueue_job, renew_job_lease
+from src.core.db.store import (
+    claim_specific_job,
+    complete_job_lease,
+    enqueue_job,
+    load_portal_quota_state,
+    renew_job_lease,
+    set_portal_quota_blocked,
+)
 from src.core.json_store import update_json_atomic
 from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
 from src.core.logger import logger
@@ -147,6 +154,7 @@ async def execute_leased_apply_cycle(
     record_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]],
     delay_seconds: float = 4.0,
     portal_label: Optional[str] = None,
+    bypass_quota_guard: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """Enqueue, claim job-level leases, run apply_fn, and release leases safely."""
     uid = get_user_id()
@@ -160,6 +168,9 @@ async def execute_leased_apply_cycle(
         for idx, job in enumerate(apply_queue):
             if is_shutting_down():
                 logger.info(f"[{label} SHUTDOWN] Server shutting down; stopping before claiming job {job.get('job_id')}.")
+                break
+            if (not dry_run) and (not bypass_quota_guard) and load_portal_quota_state(uid, portal).get("blocked"):
+                logger.warning(f"[{label} QUOTA-STOP] Portal '{portal}' daily quota is blocked; stopping before claiming {job.get('job_id')}.")
                 break
 
             jid = job["job_id"]
@@ -219,6 +230,54 @@ async def execute_leased_apply_cycle(
                 res_status = res.get("status", "applied")
                 raw_msg = str(res.get("message") or "")
                 attempt_state = classify_attempt_state(res)
+
+                if res.get("quota_blocked") or res_status == "quota_blocked":
+                    set_portal_quota_blocked(
+                        uid,
+                        portal,
+                        reason=str(res.get("error_type") or "daily_quota_expired"),
+                        workflow=source_workflow,
+                        message=raw_msg or "Portal daily application quota exhausted.",
+                    )
+                    if attempt_state == ATTEMPT_PRE_SUBMISSION:
+                        logger.warning(f"[{label} QUOTA-BLOCK] {jid} rejected by portal daily quota (unsubmitted); preserving queue & history.")
+                        complete_job_lease(
+                            uid,
+                            claim["queue_id"],
+                            worker_id,
+                            "queued",
+                            error_message=raw_msg or "Deferred cleanly on portal daily quota limit (unsubmitted).",
+                            requeue_on_shutdown=True,
+                        )
+                    else:
+                        logger.warning(f"[{label} QUOTA-BLOCK] {jid} hit quota with ambiguous post-click state; marking uncertain.")
+                        complete_job_lease(
+                            uid,
+                            claim["queue_id"],
+                            worker_id,
+                            "uncertain",
+                            error_message=raw_msg or "Portal daily quota observed after click; status uncertain.",
+                            dry_run=dry_run,
+                            applied_at=datetime.now().isoformat(),
+                            proof_screenshot=res.get("proof_screenshot"),
+                        )
+                        unc_entry = {
+                            **job,
+                            "applied_at": datetime.now().isoformat(),
+                            "path": res.get("path", "quota_blocked"),
+                            "status": "uncertain",
+                            "uncertain": True,
+                            "retry_count": prev_retry,
+                            "error_message": raw_msg,
+                            "dry_run": dry_run,
+                            "proof_screenshot": res.get("proof_screenshot"),
+                            "message": raw_msg,
+                            "attempt_state": attempt_state,
+                        }
+                        ledger = record_fn(jid, unc_entry)
+                    lease_closed = True
+                    applied_results.append({"job": job, "result": res})
+                    break
 
                 # Preserve confirmed applied and uncertain outcomes even if shutdown started mid-flight;
                 # only requeue provably unsubmitted pre-submission failures during shutdown.

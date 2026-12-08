@@ -21,6 +21,8 @@ from src.core.db.store import (
     expire_stale_queued_jobs,
     list_queue_items,
     load_discovery_state,
+    load_portal_quota_state,
+    mark_portal_quota_notified,
     mark_queue_items_status,
     requeue_deferred_jobs,
     save_discovery_state,
@@ -570,10 +572,32 @@ class NaukriJobScraper:
         max_discovered = max(1, int(getattr(user_cfg, "MAX_DISCOVERED_JOBS", 1000) or 1000))
         max_queue_backlog = max(1, int(getattr(user_cfg, "MAX_QUEUE_BACKLOG", 1000) or 1000))
 
-        # Expire stale queued items and re-promote deferred opportunities before adding new discoveries
+        # Expire stale queued items only beyond supported retention window (>= 30d),
+        # so a shorter 7d workflow never permanently expires valid 8d-30d backlog.
         if is_shutting_down():
             return {"status": "shutdown", "jobs_scraped": 0, "jobs_targeted": 0, "applications_executed": [], "dry_run": dry_run}
-        expired_in_backlog = expire_stale_queued_jobs(uid, max_age_days=max_age_days)
+        if not dry_run:
+            q_state = load_portal_quota_state(uid, "naukri")
+            if q_state.get("blocked"):
+                if not q_state.get("notified"):
+                    logger.warning(f"[NAUKRI-QUOTA] Live apply blocked for user {uid}: {q_state.get('message')}")
+                    mark_portal_quota_notified(uid, "naukri")
+                return {
+                    "status": "quota_blocked",
+                    "quota_blocked": True,
+                    "quota_reason": q_state.get("reason", "daily_quota_expired"),
+                    "message": q_state.get("message") or "Naukri daily application quota is currently blocked.",
+                    "jobs_scraped": 0,
+                    "already_applied_skipped": 0,
+                    "excluded_companies_skipped": 0,
+                    "jobs_targeted": 0,
+                    "applications_executed": [],
+                    "max_age_days": max_age_days,
+                    "target_location": target_location,
+                    "dry_run": dry_run,
+                }
+        retention_days = max(30, int(max_age_days or 30))
+        expired_in_backlog = expire_stale_queued_jobs(uid, max_age_days=retention_days)
         requeued_deferred = requeue_deferred_jobs(
             uid,
             max_queue_backlog=max_queue_backlog,
@@ -681,19 +705,20 @@ class NaukriJobScraper:
             comp = cand.get("company") or ""
             if excluded_companies and ProfileRepository.is_company_excluded(comp, excluded_companies):
                 return False, "skipped", f"Company '{comp}' is now in exclusion blacklist."
-            # 3. Current keywords revalidation (when keywords are configured)
+            # 3. Current keywords revalidation (defer temporarily instead of permanently skipping)
             if configured_keywords:
                 hay = f"{cand.get('title', '')} {cand.get('url', '')}".lower()
                 if not any(all(tok in hay for tok in kw.split()) for kw in configured_keywords):
-                    return False, "skipped", "Listing no longer matches current search keywords."
-            # 4. Current location & experience revalidation
+                    return False, "deferred", "Temporarily deferred: does not match current search keywords."
+            # 4. Current location & experience revalidation (defer temporarily so broadening preferences reconsiders)
             loc_text = str(cand.get("location") or "")
             exp_text = str(cand.get("experience") or "")
             if loc_text or exp_text:
                 is_rel, skip_reason = self._is_job_relevant(loc_text, exp_text, profile)
                 if not is_rel:
-                    return False, "skipped", f"Preference mismatch: {skip_reason}"
-            # 5. Elapsed posting age revalidation (handling date_unknown safely)
+                    return False, "deferred", f"Temporarily deferred: {skip_reason}"
+            # 5. Elapsed posting age revalidation: only permanently expire beyond retention_days (>=30d);
+            # jobs within retention_days but outside current workflow max_age_days stay queued for 30d workflows.
             elapsed_days = 0.0
             if isinstance(created_raw, str):
                 try:
@@ -706,8 +731,10 @@ class NaukriJobScraper:
             date_unknown = bool(cand.get("date_unknown"))
             base_age = cand.get("age_days")
             est_age = elapsed_days if (date_unknown or base_age is None) else (float(base_age) + elapsed_days)
+            if est_age > float(retention_days):
+                return False, "expired", f"Estimated age {est_age:.1f}d exceeds {retention_days}d retention limit."
             if est_age > float(max_age_days):
-                return False, "expired", f"Estimated age {est_age:.1f}d exceeds {max_age_days}d limit."
+                return False, "skip_cycle", f"Age {est_age:.1f}d exceeds {max_age_days}d workflow window (retained in backlog)."
             return True, None, None
 
         # Sort by effective priority (freshness bucket + anti-starvation aging); in live mode, prefer already-live items on ties
@@ -746,7 +773,8 @@ class NaukriJobScraper:
 
             valid, invalid_status, invalid_reason = _revalidate_candidate(payload, qrow.get("created_at"))
             if not valid:
-                invalid_queue_updates[jid] = (invalid_status or "skipped", invalid_reason)
+                if invalid_status != "skip_cycle":
+                    invalid_queue_updates[jid] = (invalid_status or "skipped", invalid_reason)
                 continue
 
             seen_candidate_ids.add(jid)
@@ -791,8 +819,12 @@ class NaukriJobScraper:
             portal_label="Naukri",
         )
 
+        quota_after = load_portal_quota_state(uid, "naukri") if not dry_run else {"blocked": False}
+        final_status = "quota_blocked" if quota_after.get("blocked") else "cycle_completed"
         return {
-            "status": "cycle_completed",
+            "status": final_status,
+            "quota_blocked": bool(quota_after.get("blocked", False)),
+            "quota_reason": quota_after.get("reason"),
             "jobs_scraped": len(scraped_jobs),
             "already_applied_skipped": already_applied_count,
             "excluded_companies_skipped": excluded_skipped_count,
@@ -803,6 +835,9 @@ class NaukriJobScraper:
             "jobs_targeted": len(apply_queue),
             "applications_executed": applied_results,
             "total_ledger_count": len(ledger),
+            "max_age_days": max_age_days,
+            "target_location": target_location,
+            "roles": configured_keywords,
             "dry_run": dry_run,
         }
 

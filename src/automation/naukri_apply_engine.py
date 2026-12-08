@@ -153,6 +153,28 @@ class NaukriAutoApplyEngine:
                 result["message"] = dom_health.get("message")
                 return result
 
+            # Guard against redirect-based URL validation bypass before interacting with the listing.
+            landed_url = (page.url or "").lower()
+            if "naukri.com/job-listings-" in job_url.lower() and landed_url:
+                from urllib.parse import urlparse as _urlparse
+                landed_host = (_urlparse(landed_url).hostname or "").lower()
+                if landed_host not in ("www.naukri.com", "naukri.com"):
+                    result["path"] = "redirect_mismatch"
+                    result["status"] = "failed"
+                    result["error_type"] = "redirect_mismatch"
+                    result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                    result["message"] = f"Listing redirected off Naukri domain before Apply ({landed_host})."
+                    return result
+                exp_nums = re.findall(r"\d{6,}", job_url)
+                land_nums = re.findall(r"\d{6,}", landed_url)
+                if exp_nums and land_nums and exp_nums[-1] not in land_nums:
+                    result["path"] = "redirect_mismatch"
+                    result["status"] = "failed"
+                    result["error_type"] = "redirect_mismatch"
+                    result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                    result["message"] = "Listing redirected to a different Naukri job ID before Apply."
+                    return result
+
             # Check for genuine expired/closed job listing text only after auth health passes
             # (never classify login walls, CAPTCHAs, or transient load failures as expired).
             try:
@@ -175,6 +197,26 @@ class NaukriAutoApplyEngine:
                     return result
             except Exception:
                 pass
+
+            # Check for explicit Naukri daily application quota exhaustion BEFORE clicking Apply
+            quota_msg = await self._detect_daily_quota_limit(page)
+            if quota_msg:
+                logger.warning(f"[NAUKRI-QUOTA] Daily application quota exhausted before click: {quota_msg}")
+                settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                q_shot = settings.SCREENSHOTS_DIR / f"naukri_quota_blocked_{timestamp}.png"
+                try:
+                    await page.screenshot(path=str(q_shot))
+                    result["proof_screenshot"] = str(q_shot)
+                except Exception:
+                    pass
+                result["path"] = "quota_blocked"
+                result["status"] = "quota_blocked"
+                result["quota_blocked"] = True
+                result["error_type"] = "daily_quota_expired"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = "Naukri daily application quota has expired (not submitted)."
+                return result
 
             # Extract company name and check candidate's exclusion blacklist
             comp_name = ""
@@ -302,6 +344,27 @@ class NaukriAutoApplyEngine:
                     result["attempt_state"] = ATTEMPT_CONFIRMED
                     result["message"] = "1-Click Easy Apply completed directly using your authenticated Naukri profile."
                     result["proof_screenshot"] = None
+                    return result
+
+                quota_msg = await self._detect_daily_quota_limit(page)
+                if quota_msg:
+                    if not popup_page_task.done():
+                        popup_page_task.cancel()
+                    logger.warning(f"[NAUKRI-QUOTA] Daily application quota rejection observed after Apply click: {quota_msg}")
+                    settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                    q_shot = settings.SCREENSHOTS_DIR / f"naukri_quota_blocked_{timestamp}.png"
+                    try:
+                        await page.screenshot(path=str(q_shot))
+                        result["proof_screenshot"] = str(q_shot)
+                    except Exception:
+                        pass
+                    result["path"] = "quota_blocked"
+                    result["status"] = "quota_blocked"
+                    result["quota_blocked"] = True
+                    result["error_type"] = "daily_quota_expired"
+                    # Explicit portal rejection proves non-submission for this click.
+                    result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                    result["message"] = "Naukri daily application quota has expired (not submitted)."
                     return result
 
                 await asyncio.sleep(0.5)
@@ -452,6 +515,81 @@ class NaukriAutoApplyEngine:
     # =========================================================================
     # PATH 1 HELPERS
     # =========================================================================
+    async def _detect_daily_quota_limit(self, page: Page) -> Optional[str]:
+        """Detect explicit Naukri daily application quota banners or messages."""
+        quota_phrases = (
+            "your daily quota has been expired",
+            "daily quota has been expired",
+            "daily apply quota",
+            "daily application limit",
+            "maximum applications per day",
+            "quota exceeded",
+        )
+        try:
+            body_text = ((await page.inner_text("body")) or "")[:3000].lower()
+            for phrase in quota_phrases:
+                if phrase in body_text:
+                    return phrase
+        except Exception:
+            pass
+        for sel in ("[role='alert']", ".err-msg", ".error-msg", ".quota-msg", "[class*='error']", "[class*='alert']"):
+            try:
+                el = await page.query_selector(sel)
+                if el and await el.is_visible():
+                    txt = ((await el.inner_text()) or "").strip().lower()
+                    for phrase in quota_phrases:
+                        if phrase in txt:
+                            return phrase
+            except Exception:
+                pass
+        return None
+
+    async def verify_quota_available(
+        self,
+        probe_url: Optional[str] = None,
+        *,
+        operator_authorized: bool = False,
+    ) -> Dict[str, Any]:
+        """Read-only Naukri quota availability check; never submits or clears without positive evidence."""
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        health = NaukriJobScraper.check_session_health()
+        if not health.get("healthy"):
+            return {"available": False, "verified": False, "reason": health.get("reason", "session_expired"), "message": health.get("message")}
+
+        if not operator_authorized:
+            return {
+                "available": False,
+                "verified": False,
+                "reason": "operator_authorization_required",
+                "message": "Explicit operator authorization is required before verifying Naukri quota state.",
+            }
+
+        target = probe_url or service_url("https_www_naukri_com_mnjuser_profile")
+        factory = BrowserFactory(platform_name="naukri", headless=self.headless)
+        _, page = await factory.init_session()
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=30000)
+            await asyncio.sleep(2)
+            dom_health = await self.check_page_authenticated(page)
+            if not dom_health.get("healthy"):
+                return {"available": False, "verified": False, "reason": dom_health.get("reason", "session_expired"), "message": dom_health.get("message")}
+            q_msg = await self._detect_daily_quota_limit(page)
+            if q_msg:
+                return {"available": False, "verified": True, "reason": "daily_quota_expired", "message": f"Naukri quota restriction active: {q_msg}"}
+        finally:
+            await factory.close()
+
+        return {
+            "available": False,
+            "verified": False,
+            "reason": "unverified_without_positive_evidence",
+            "message": (
+                "Read-only check cannot prove Naukri quota availability from absence of a warning; "
+                "retaining quota-blocked status."
+            ),
+        }
+
     async def _check_already_applied(self, page: Page) -> bool:
         """Check if listing shows an 'Already Applied' badge or button."""
         selectors = [

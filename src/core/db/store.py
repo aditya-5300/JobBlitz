@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import shutil
 import threading
+import uuid
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -286,14 +287,24 @@ def upsert_application(
         return True
 
 
-def delete_applications(uid: str, job_ids: Iterable[str]) -> List[str]:
-    """Delete applications and any queued/leased work items for those job_ids."""
+def delete_applications_guarded(uid: str, job_ids: Iterable[str]) -> Dict[str, Any]:
+    """Delete only non-protected applications, preserving confirmed-live, already-applied, uncertain, and leased records."""
     ensure_user_migrated(uid)
     targets = [str(j) for j in job_ids if j]
     if not targets:
-        return []
+        return {"deleted_ids": [], "protected": {}}
     removed: List[str] = []
+    protected: Dict[str, str] = {}
     with get_session(immediate=True) as s:
+        leased_ids = set(
+            s.execute(
+                select(JobQueueItem.job_id).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.job_id.in_(targets),
+                    JobQueueItem.status == "leased",
+                )
+            ).scalars().all()
+        )
         rows = s.execute(
             select(ApplicationRecord).where(
                 ApplicationRecord.user_id == uid,
@@ -301,19 +312,39 @@ def delete_applications(uid: str, job_ids: Iterable[str]) -> List[str]:
             )
         ).scalars().all()
         for r in rows:
+            st = (r.status or "").strip().lower()
+            pth = (r.path or "").strip().lower()
+            if r.job_id in leased_ids:
+                protected[r.job_id] = "active_lease"
+                continue
+            if bool(r.uncertain) or st == "uncertain":
+                protected[r.job_id] = "uncertain"
+                continue
+            if pth == "already_applied" or st == "skipped":
+                protected[r.job_id] = "already_applied"
+                continue
+            if (not bool(r.dry_run)) and st in ("applied", "submitted"):
+                protected[r.job_id] = "confirmed_live"
+                continue
             removed.append(r.job_id)
             s.delete(r)
 
-        q_rows = s.execute(
-            select(JobQueueItem).where(
-                JobQueueItem.user_id == uid,
-                JobQueueItem.job_id.in_(targets),
-                JobQueueItem.status.in_(("queued", "leased")),
-            )
-        ).scalars().all()
-        for q in q_rows:
-            s.delete(q)
-    return removed
+        if removed:
+            q_rows = s.execute(
+                select(JobQueueItem).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.job_id.in_(removed),
+                    JobQueueItem.status.in_(("queued",)),
+                )
+            ).scalars().all()
+            for q in q_rows:
+                s.delete(q)
+    return {"deleted_ids": removed, "protected": protected}
+
+
+def delete_applications(uid: str, job_ids: Iterable[str]) -> List[str]:
+    """Delete only non-protected applications and queued items for those job_ids."""
+    return list(delete_applications_guarded(uid, job_ids).get("deleted_ids") or [])
 
 
 # ---------------------------------------------------------------------------
@@ -1126,8 +1157,91 @@ def generate_historical_reconciliation_report(uid: str) -> Dict[str, Any]:
         app_rows = s.execute(select(ApplicationRecord).where(ApplicationRecord.user_id == uid)).scalars().all()
         app_by_id = {r.job_id: r for r in app_rows}
 
+        now = utc_now()
         uncertain_live_queue = [
             r for r in q_rows if r.status == "uncertain" and not bool((r.payload_json or {}).get("dry_run", True))
+        ]
+        uncertain_all_queue = [r for r in q_rows if r.status == "uncertain"]
+        leased_job_ids = {r.job_id for r in q_rows if r.status == "leased"}
+
+        try:
+            from src.core.profile_repository import ProfileRepository
+            from src.core.search_preferences import keywords as _cfg_keywords
+            _repo = ProfileRepository()
+            _profile = _repo.load()
+            _excluded = _repo.get_excluded_companies()
+            _keywords = [k.strip().lower() for k in _cfg_keywords() if k and k.strip()]
+            _target_locs = [str(x).strip().lower() for x in (_profile.get("preferences", {}).get("target_locations") or []) if x]
+        except Exception:
+            _excluded = []
+            _keywords = []
+            _target_locs = []
+
+        historically_incorrect_7d = []
+        currently_recoverable_30d = []
+        aged_out_over_30d = []
+        unknown_age_7d_expired = []
+        for r in q_rows:
+            if r.status != "expired":
+                continue
+            payload = dict(r.payload_json or {})
+            base_age = payload.get("age_days")
+            date_unknown = bool(payload.get("date_unknown"))
+            err_l = str(r.last_error or "").lower()
+            is_7d_bug = ("7d limit" in err_l or "> 7d" in err_l)
+            if not is_7d_bug:
+                continue
+            if date_unknown or base_age is None:
+                unknown_age_7d_expired.append(r)
+                continue
+            try:
+                base_age_f = float(base_age)
+            except (TypeError, ValueError):
+                unknown_age_7d_expired.append(r)
+                continue
+            if base_age_f > 30.0:
+                continue
+
+            historically_incorrect_7d.append(r)
+            obs_dt = _ensure_utc(r.created_at)
+            if obs_dt is None:
+                unknown_age_7d_expired.append(r)
+                continue
+            elapsed_days = max(0.0, (now - obs_dt).total_seconds() / 86400.0)
+            current_est_age = base_age_f + elapsed_days
+            if current_est_age > 30.0:
+                aged_out_over_30d.append(r)
+                continue
+
+            # Revalidate canonical ledger, active lease, and current preferences without mutating records
+            if r.job_id in leased_job_ids:
+                continue
+            app_rec = app_by_id.get(r.job_id)
+            if app_rec is not None:
+                st_l = (app_rec.status or "").strip().lower()
+                if bool(app_rec.uncertain) or st_l == "uncertain":
+                    continue
+                if (not bool(app_rec.dry_run)) and st_l in ("applied", "submitted"):
+                    continue
+                if (app_rec.path or "").strip().lower() == "already_applied":
+                    continue
+            comp = str(r.company or payload.get("company") or "")
+            if _excluded and any(ex.lower() in comp.lower() for ex in _excluded if ex):
+                continue
+            if _keywords:
+                hay = f"{r.title or payload.get('title', '')} {r.url or payload.get('url', '')}".lower()
+                if not any(all(tok in hay for tok in kw.split()) for kw in _keywords):
+                    continue
+            if _target_locs:
+                loc_l = str(r.location or payload.get("location") or "").lower()
+                if loc_l and not any(tl in loc_l for tl in _target_locs):
+                    continue
+            currently_recoverable_30d.append(r)
+
+        uncertain_apps = [r for r in app_rows if bool(r.uncertain) or (r.status or "").strip().lower() == "uncertain"]
+        uncertain_quota_apps = [
+            r for r in uncertain_apps
+            if "quota" in str(r.error_message or "").lower()
         ]
         shutdown_failed_apps = [
             r for r in app_rows if "cannot schedule new futures after shutdown" in str(r.error_message or "").lower()
@@ -1148,15 +1262,28 @@ def generate_historical_reconciliation_report(uid: str) -> Dict[str, Any]:
 
         return {
             "uncertain_live_queue_count": len(uncertain_live_queue),
+            "uncertain_total_queue_count": len(uncertain_all_queue),
             "uncertain_live_with_app_record": sum(1 for r in uncertain_live_queue if r.job_id in app_by_id),
+            "uncertain_quota_banner_count": len(uncertain_quota_apps),
+            "uncertain_other_count": len(uncertain_apps) - len(uncertain_quota_apps),
+            "incorrectly_expired_within_30d_count": len(historically_incorrect_7d),
+            "currently_recoverable_within_30d_count": len(currently_recoverable_30d),
+            "aged_out_over_30d_count": len(aged_out_over_30d),
+            "unknown_age_expired_count": len(unknown_age_7d_expired),
             "shutdown_failed_count": len(shutdown_failed_apps),
             "verified_overwritten_dry_run_count": len(verified_overwritten),
             "potential_untracked_overwrites_count": len(untracked_shutdown_dry_run),
+            "recovery_candidates": {
+                "requeue_expired_within_30d": len(currently_recoverable_30d),
+                "manual_reconcile_uncertain": len(uncertain_all_queue),
+                "manual_review_shutdown_errors": len(shutdown_failed_apps),
+            },
             "recovery_limitations": (
                 "Pre-Phase-2.4.3 shutdown overwrites lacked extra_json.previous_history; "
-                "distinguishing newly failed vs overwritten Dry-Run records requires backup/log correlation."
+                "distinguishing newly failed vs overwritten Dry-Run records requires backup/log correlation. "
+                "Uncertain attempts require screenshot/portal verification before any retry."
             ),
-            "recovery_action_required": "Manual review via /api/jobs/reconcile; no automatic live retries.",
+            "recovery_action_required": "Manual review via /api/jobs/reconcile; no automatic live retries or mutations.",
         }
 
 
@@ -1356,14 +1483,14 @@ def save_cron_state(uid: str, state: Dict[str, Any]) -> None:
         if "total_cycles" in state:
             rec.total_cycles = int(state["total_cycles"] or 0)
         if "latest_summary" in state:
-            # Preserve discovery_state across scheduler history updates so feed cursors & telemetry survive.
-            existing_disc = None
-            if isinstance(rec.latest_summary_json, dict) and "discovery_state" in rec.latest_summary_json:
-                existing_disc = rec.latest_summary_json["discovery_state"]
+            # Preserve discovery_state and quota_state across scheduler history updates.
+            existing_summary = rec.latest_summary_json if isinstance(rec.latest_summary_json, dict) else {}
             new_summary = dict(state["latest_summary"]) if isinstance(state["latest_summary"], dict) else {}
-            if existing_disc is not None and "discovery_state" not in new_summary:
-                new_summary["discovery_state"] = existing_disc
-            rec.latest_summary_json = new_summary if (state["latest_summary"] is not None or existing_disc is not None) else None
+            for preserved_key in ("discovery_state", "quota_state"):
+                if preserved_key in existing_summary and preserved_key not in new_summary:
+                    new_summary[preserved_key] = existing_summary[preserved_key]
+            has_preserved = any(k in new_summary for k in ("discovery_state", "quota_state"))
+            rec.latest_summary_json = new_summary if (state["latest_summary"] is not None or has_preserved) else None
 
 
 def get_queue_summary(uid: str) -> Dict[str, Any]:
@@ -1416,8 +1543,10 @@ def get_queue_summary(uid: str) -> Dict[str, Any]:
         )
 
         discovery_state = {}
+        quota_state = {}
         if cron_rec and isinstance(cron_rec.latest_summary_json, dict):
             discovery_state = dict(cron_rec.latest_summary_json.get("discovery_state") or {})
+            quota_state = dict((cron_rec.latest_summary_json.get("quota_state") or {}).get("naukri") or {})
 
         return {
             "queued": queued,
@@ -1441,6 +1570,10 @@ def get_queue_summary(uid: str) -> Dict[str, Any]:
             "feed_cursor": int(discovery_state.get("feed_cursor", 0) or 0),
             "feed_pages": dict(discovery_state.get("feed_pages") or {}),
             "last_scan_at": discovery_state.get("last_scan_at"),
+            "quota_blocked": bool(quota_state.get("blocked", False)),
+            "quota_reason": quota_state.get("reason"),
+            "quota_blocked_at": quota_state.get("blocked_at"),
+            "quota_message": quota_state.get("message"),
         }
 
 
@@ -1464,6 +1597,209 @@ def save_discovery_state(uid: str, discovery_state: Dict[str, Any]) -> None:
         summary = dict(rec.latest_summary_json or {}) if isinstance(rec.latest_summary_json, dict) else {}
         summary["discovery_state"] = dict(discovery_state or {})
         rec.latest_summary_json = summary
+
+
+def load_portal_quota_state(uid: str, portal: str = "naukri") -> Dict[str, Any]:
+    """Load persistent account-level quota-blocked state for uid and portal."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    with get_session() as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec and isinstance(rec.latest_summary_json, dict):
+            q_map = rec.latest_summary_json.get("quota_state") or {}
+            if isinstance(q_map, dict) and isinstance(q_map.get(p_key), dict):
+                return dict(q_map[p_key])
+    return {"blocked": False, "notified": False}
+
+
+def set_portal_quota_blocked(
+    uid: str,
+    portal: str = "naukri",
+    *,
+    reason: str = "daily_quota_expired",
+    workflow: str = "unknown",
+    message: str = "",
+) -> Dict[str, Any]:
+    """Persist account-level quota-blocked state atomically so all workflows stop live clicks."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None:
+            rec = CronStateRecord(user_id=uid)
+            s.add(rec)
+        summary = dict(rec.latest_summary_json or {}) if isinstance(rec.latest_summary_json, dict) else {}
+        q_map = dict(summary.get("quota_state") or {}) if isinstance(summary.get("quota_state"), dict) else {}
+        prev = dict(q_map.get(p_key) or {}) if isinstance(q_map.get(p_key), dict) else {}
+        already_notified = bool(prev.get("blocked")) and bool(prev.get("notified"))
+        prev_gen = int(prev.get("generation", 0) or 0)
+        entry = {
+            "blocked": True,
+            "reason": reason,
+            "message": message or "Portal daily application quota reached.",
+            "workflow": workflow,
+            "blocked_at": prev.get("blocked_at") if prev.get("blocked") else utc_now().isoformat(),
+            "generation": prev_gen + 1,
+            "verify_in_progress": bool(prev.get("verify_in_progress", False)),
+            "notified": already_notified,
+        }
+        q_map[p_key] = entry
+        summary["quota_state"] = q_map
+        rec.latest_summary_json = summary
+        return dict(entry)
+
+
+def mark_portal_quota_notified(uid: str, portal: str = "naukri") -> None:
+    """Record that the user/operator has been notified once for the current quota block."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None or not isinstance(rec.latest_summary_json, dict):
+            return
+        summary = dict(rec.latest_summary_json)
+        q_map = dict(summary.get("quota_state") or {})
+        if isinstance(q_map.get(p_key), dict):
+            cur = dict(q_map[p_key])
+            cur["notified"] = True
+            q_map[p_key] = cur
+            summary["quota_state"] = q_map
+            rec.latest_summary_json = summary
+
+
+def acquire_quota_verify_slot(
+    uid: str,
+    portal: str = "naukri",
+    *,
+    owner_id: Optional[str] = None,
+) -> Optional[Tuple[int, Optional[str], str]]:
+    """Atomically reserve the single account-scoped quota verification slot with unique owner_id."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    slot_owner = owner_id or f"qv:{uuid.uuid4().hex[:12]}"
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None:
+            rec = CronStateRecord(user_id=uid)
+            s.add(rec)
+        summary = dict(rec.latest_summary_json or {}) if isinstance(rec.latest_summary_json, dict) else {}
+        q_map = dict(summary.get("quota_state") or {}) if isinstance(summary.get("quota_state"), dict) else {}
+        cur = dict(q_map.get(p_key) or {}) if isinstance(q_map.get(p_key), dict) else {}
+        if cur.get("verify_in_progress"):
+            return None
+        gen = int(cur.get("generation", 0) or 0)
+        blocked_at = cur.get("blocked_at")
+        cur["verify_in_progress"] = True
+        cur["verify_owner"] = slot_owner
+        cur["verify_started_at"] = utc_now().isoformat()
+        q_map[p_key] = cur
+        summary["quota_state"] = q_map
+        rec.latest_summary_json = summary
+        return (gen, blocked_at, slot_owner)
+
+
+def release_quota_verify_slot(
+    uid: str,
+    portal: str = "naukri",
+    *,
+    owner_id: Optional[str] = None,
+) -> bool:
+    """Release the verification slot only when owned by owner_id (stale workers cannot clear newer slots)."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None or not isinstance(rec.latest_summary_json, dict):
+            return False
+        summary = dict(rec.latest_summary_json)
+        q_map = dict(summary.get("quota_state") or {})
+        if isinstance(q_map.get(p_key), dict):
+            cur = dict(q_map[p_key])
+            if owner_id is not None and cur.get("verify_owner") not in (None, owner_id):
+                return False
+            cur["verify_in_progress"] = False
+            cur.pop("verify_owner", None)
+            cur.pop("verify_started_at", None)
+            q_map[p_key] = cur
+            summary["quota_state"] = q_map
+            rec.latest_summary_json = summary
+            return True
+    return False
+
+
+def recover_abandoned_quota_verify_slots() -> int:
+    """Recover abandoned quota verification slots on startup after exclusive process lock acquisition.
+
+    Preserves blocked, generation, blocked_at, and notified state. Never releases while an active
+    worker is registered in-process.
+    """
+    from src.core.locks import get_active_worker_count
+
+    if get_active_worker_count() > 0:
+        return 0
+    recovered = 0
+    with get_session(immediate=True) as s:
+        rows = s.execute(select(CronStateRecord)).scalars().all()
+        for rec in rows:
+            if not isinstance(rec.latest_summary_json, dict):
+                continue
+            summary = dict(rec.latest_summary_json)
+            q_map = summary.get("quota_state")
+            if not isinstance(q_map, dict):
+                continue
+            updated_q_map = dict(q_map)
+            changed = False
+            for p_key, raw_q in q_map.items():
+                if isinstance(raw_q, dict) and raw_q.get("verify_in_progress"):
+                    cur = dict(raw_q)
+                    cur["verify_in_progress"] = False
+                    cur.pop("verify_owner", None)
+                    cur.pop("verify_started_at", None)
+                    updated_q_map[p_key] = cur
+                    changed = True
+                    recovered += 1
+            if changed:
+                summary["quota_state"] = updated_q_map
+                rec.latest_summary_json = summary
+    return recovered
+
+
+def clear_portal_quota_blocked(
+    uid: str,
+    portal: str = "naukri",
+    *,
+    verified_by: str = "manual_probe",
+    expected_generation: Optional[int] = None,
+    expected_blocked_at: Optional[str] = None,
+    owner_id: Optional[str] = None,
+) -> bool:
+    """Clear quota-blocked state only when generation/blocked_at/owner_id still match."""
+    ensure_user_migrated(uid)
+    p_key = (portal or "naukri").strip().lower()
+    with get_session(immediate=True) as s:
+        rec = s.get(CronStateRecord, uid)
+        if rec is None or not isinstance(rec.latest_summary_json, dict):
+            return False
+        summary = dict(rec.latest_summary_json)
+        q_map = dict(summary.get("quota_state") or {})
+        cur = dict(q_map.get(p_key) or {}) if isinstance(q_map.get(p_key), dict) else {}
+        if expected_generation is not None and int(cur.get("generation", 0) or 0) != int(expected_generation):
+            return False
+        if expected_blocked_at is not None and cur.get("blocked_at") != expected_blocked_at:
+            return False
+        if owner_id is not None and cur.get("verify_owner") not in (None, owner_id):
+            return False
+        q_map[p_key] = {
+            "blocked": False,
+            "notified": False,
+            "verify_in_progress": False,
+            "generation": int(cur.get("generation", 0) or 0),
+            "cleared_at": utc_now().isoformat(),
+            "verified_by": verified_by,
+        }
+        summary["quota_state"] = q_map
+        rec.latest_summary_json = summary
+        return True
 
 
 def list_active_cron_users() -> List[Dict[str, Any]]:

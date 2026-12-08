@@ -2849,7 +2849,7 @@
             panel.classList.remove('hidden');
             badge.innerText = 'Scraping Active...';
             badge.className = 'px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 font-mono text-[11px] animate-pulse';
-            progressList.innerHTML = `<div class="text-slate-400 p-2 font-mono text-[11px]"><i class="fa-solid fa-spinner fa-spin mr-1.5 text-cyan-400"></i>Scraping & applying across ${selectedPortals.map(p => p.toUpperCase()).join(' · ')} (&le; 20d)...</div>`;
+            progressList.innerHTML = `<div class="text-slate-400 p-2 font-mono text-[11px]"><i class="fa-solid fa-spinner fa-spin mr-1.5 text-cyan-400"></i>Scraping & applying across ${selectedPortals.map(p => p.toUpperCase()).join(' · ')} (&le; ${maxAge}d)...</div>`;
 
             try {
                 const res = await fetch('/api/multi-portal/scrape-and-apply', {
@@ -3475,7 +3475,7 @@
                 });
                 const data = await resp.json();
                 if (resp.ok && data.status === 'success') {
-                    const deletedSet = new Set(data.deleted_ids || checked);
+                    const deletedSet = new Set(data.deleted_ids || []);
                     if (window.appliedJobsCache) {
                         window.appliedJobsCache = window.appliedJobsCache.filter(j => !deletedSet.has(j.job_id));
                     }
@@ -3483,6 +3483,9 @@
                     if (selectAll) selectAll.checked = false;
                     applyLedgerFilters();
                     updateSelectedJobsCount();
+                    if (data.protected_count > 0) {
+                        alert(data.message || `Protected ${data.protected_count} record(s) from deletion.`);
+                    }
                 } else {
                     alert(`Failed to delete selected jobs: ${data.message || 'Server error'}`);
                 }

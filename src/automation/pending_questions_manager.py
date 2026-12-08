@@ -181,9 +181,28 @@ class PendingQuestionsManager:
             return {"status": "error", "message": f"Job URL not found for ID: {job_id}"}
 
         import uuid as _uuid
-        from src.core.db.store import claim_specific_job, classify_job_block_status, complete_job_lease
+        from src.core.db.store import (
+            claim_specific_job,
+            classify_job_block_status,
+            complete_job_lease,
+            load_portal_quota_state,
+            mark_portal_quota_notified,
+            set_portal_quota_blocked,
+        )
         from src.core.user_context import user_id as _user_id
         uid = _user_id()
+        if not dry_run:
+            q_state = load_portal_quota_state(uid, "naukri")
+            if q_state.get("blocked"):
+                if not q_state.get("notified"):
+                    logger.warning(f"[RESOLVE-REAPPLY] Naukri daily quota blocked for {uid}: {q_state.get('message')}")
+                    mark_portal_quota_notified(uid, "naukri")
+                return {
+                    "status": "quota_blocked",
+                    "quota_blocked": True,
+                    "message": q_state.get("message") or "Naukri daily application quota is currently blocked (answer saved).",
+                    "answer_saved": answer,
+                }
         worker_id = f"resolve_question:{_uuid.uuid4().hex[:8]}"
         claim = claim_specific_job(
             uid,
@@ -264,6 +283,30 @@ class PendingQuestionsManager:
 
             attempt_state = classify_attempt_state(app_res)
             res_status = app_res.get("status", "applied")
+            if app_res.get("quota_blocked") or res_status == "quota_blocked":
+                set_portal_quota_blocked(
+                    uid,
+                    "naukri",
+                    reason=str(app_res.get("error_type") or "daily_quota_expired"),
+                    workflow="resolve_question",
+                    message=str(app_res.get("message") or "Naukri daily application quota exhausted."),
+                )
+                if attempt_state == "pre_submission":
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "queued",
+                        error_message="Deferred on Naukri daily quota limit (unsubmitted).",
+                        requeue_on_shutdown=True,
+                    )
+                    return {
+                        "status": "quota_blocked",
+                        "quota_blocked": True,
+                        "job_id": job_id,
+                        "answer_saved": answer,
+                        "message": app_res.get("message") or "Naukri daily quota exhausted (answer saved).",
+                    }
             if should_requeue_on_shutdown(app_res, is_shutdown=is_shutting_down()):
                 complete_job_lease(
                     uid,

@@ -27,21 +27,31 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None, source_wor
     all_results = {}
     total_scraped = 0
     total_applied = 0
+    total_skipped = 0
+    total_excluded = 0
     all_executions = []
+    naukri_max_age = settings.MAX_JOB_AGE_DAYS
+    naukri_loc = ""
+    naukri_roles = []
 
     # Naukri (always primary)
     if "naukri" in portals:
         scraper = NaukriJobScraper(headless=True)
+        naukri_loc = next(iter(ProfileRepository().load().get("preferences", {}).get("target_locations", [])), "")
         result = await scraper.run_autonomous_apply_cycle(
             max_jobs_to_apply=settings.APPLY_LIMIT,
             max_age_days=settings.MAX_JOB_AGE_DAYS,
             dry_run=dry_run,
-            target_location=next(iter(ProfileRepository().load().get("preferences", {}).get("target_locations", [])), ""),
+            target_location=naukri_loc,
             source_workflow=source_workflow,
         )
         all_results["naukri"] = result
         total_scraped += result.get("jobs_scraped", 0)
         total_applied += result.get("jobs_targeted", 0)
+        total_skipped += result.get("already_applied_skipped", 0)
+        total_excluded += result.get("excluded_companies_skipped", 0)
+        naukri_max_age = result.get("max_age_days", settings.MAX_JOB_AGE_DAYS)
+        naukri_roles = list(result.get("roles") or [])
         all_executions.extend(result.get("applications_executed", []))
 
     # Secondary portals (Cutshort, Indeed, Wellfound, Hirist) live automation is ON HOLD for Naukri-only release
@@ -117,11 +127,20 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None, source_wor
             logger.warning(f"[CRON] Hirist cycle failed: {e}")
             all_results["hirist"] = {"status": "error", "message": str(e)}
 
+    naukri_res = all_results.get("naukri") or {}
+    cycle_status = naukri_res.get("status") if naukri_res.get("status") in ("quota_blocked", "shutdown", "session_expired") else "cycle_completed"
     return {
-        "status": "cycle_completed",
+        "status": cycle_status,
+        "quota_blocked": bool(naukri_res.get("quota_blocked", False)),
+        "quota_reason": naukri_res.get("quota_reason"),
         "portals_run": portals,
         "jobs_scraped": total_scraped,
         "jobs_targeted": total_applied,
+        "already_applied_skipped": total_skipped,
+        "excluded_companies_skipped": total_excluded,
+        "max_age_days": naukri_max_age,
+        "target_location": naukri_loc,
+        "roles": naukri_roles,
         "applications_executed": all_executions,
         "portal_results": all_results,
         "dry_run": dry_run,
@@ -308,8 +327,9 @@ class HourlyApplyCron:
                 sleep_seconds = max(1.0, (next_dt - cycle_end).total_seconds())
                 self._save_history(summary)
 
-                # Send email report
-                await self._send_email_report(summary)
+                # Send email report only for executed cycles (suppress on overlap guard)
+                if summary.get("status") != "skipped_overlap":
+                    await self._send_email_report(summary)
 
             except asyncio.CancelledError:
                 logger.info("[CRON] Hourly cron loop cancelled.")
@@ -341,20 +361,48 @@ class HourlyApplyCron:
 
     async def _send_email_report(self, cycle_data: Dict[str, Any]) -> bool:
         """Format and dispatch the email summary report to the candidate."""
-        subject = f"🚀 [JobBlitz Report] Hourly Autonomous Apply Digest ({datetime.now().strftime('%d %b %H:%M')})"
-        
-        jobs_targeted = cycle_data.get("jobs_targeted", 0)
-        jobs_scraped = cycle_data.get("jobs_scraped", 0)
-        skipped = cycle_data.get("already_applied_skipped", 0)
-        excluded_skipped = cycle_data.get("excluded_companies_skipped", 0)
+        raw_status = str(cycle_data.get("status") or "cycle_completed").strip().lower()
+        if raw_status == "skipped_overlap":
+            logger.info("[CRON] Suppressing email digest for skipped_overlap cycle.")
+            return False
+
+        jobs_targeted = int(cycle_data.get("jobs_targeted", 0) or 0)
+        jobs_scraped = int(cycle_data.get("jobs_scraped", 0) or 0)
+        skipped = int(cycle_data.get("already_applied_skipped", 0) or 0)
+        excluded_skipped = int(cycle_data.get("excluded_companies_skipped", 0) or 0)
         executed = cycle_data.get("applications_executed", [])
+        is_dry = bool(cycle_data.get("dry_run", settings.CRON_DRY_RUN))
+        mode_label = "Dry-Run" if is_dry else "LIVE"
+        max_age_days = int(cycle_data.get("max_age_days") or settings.MAX_JOB_AGE_DAYS or 30)
+
+        profile = ProfileRepository().load()
+        prefs = profile.get("preferences", {}) if isinstance(profile, dict) else {}
+        target_locs = cycle_data.get("target_location") or ", ".join(prefs.get("target_locations") or []) or "Configured Locations"
+        target_roles = ", ".join(cycle_data.get("roles") or prefs.get("keywords") or []) or "Configured Roles"
+
+        applied_cnt = sum(1 for x in executed if str((x.get("result") or {}).get("status", "")).lower() in ("applied", "submitted"))
+        uncertain_cnt = sum(1 for x in executed if bool((x.get("result") or {}).get("uncertain")) or str((x.get("result") or {}).get("status", "")).lower() == "uncertain")
+        failed_cnt = sum(1 for x in executed if str((x.get("result") or {}).get("status", "")).lower() in ("failed", "error"))
+
+        if raw_status == "quota_blocked" or cycle_data.get("quota_blocked"):
+            outcome_label = "Quota-Blocked"
+        elif raw_status in ("shutdown", "interrupted", "cancelled"):
+            outcome_label = "Interrupted"
+        elif raw_status in ("failed", "error", "session_expired") or (jobs_targeted > 0 and applied_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0):
+            outcome_label = "Failed"
+        elif jobs_scraped == 0 and jobs_targeted == 0:
+            outcome_label = "Empty"
+        else:
+            outcome_label = "Completed"
+
+        subject = f"[JobBlitz {mode_label}] {outcome_label} Cycle Digest ({max_age_days}d · {datetime.now().strftime('%d %b %H:%M')})"
 
         # Build clean HTML email body
         items_html = ""
         for item in executed:
             j = item.get("job", {})
             r = item.get("result", {})
-            status_color = "#10b981" if "success" in r.get("status", "") or "verified" in r.get("status", "") else "#f59e0b"
+            status_color = "#10b981" if "success" in r.get("status", "") or "applied" in r.get("status", "") else "#f59e0b"
             items_html += f"""
             <tr style="border-bottom: 1px solid #334155;">
                 <td style="padding: 10px; font-weight: bold; color: #f8fafc;">{j.get('title', 'Role')}</td>
@@ -366,25 +414,30 @@ class HourlyApplyCron:
             """
 
         if not items_html:
-            items_html = "<tr><td colspan='5' style='padding: 12px; color: #94a3b8; text-align: center;'>No new unapplied listings found during this cycle. All fresh jobs already processed!</td></tr>"
+            empty_msg = (
+                "Portal daily quota limit reached; live submissions paused safely."
+                if outcome_label == "Quota-Blocked"
+                else "No new eligible listings executed during this cycle."
+            )
+            items_html = f"<tr><td colspan='5' style='padding: 12px; color: #94a3b8; text-align: center;'>{empty_msg}</td></tr>"
 
         html_content = f"""
         <html>
         <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0f172a; color: #e2e8f0; padding: 20px;">
             <div style="max-width: 650px; margin: 0 auto; background-color: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden;">
                 <div style="background: linear-gradient(135deg, #059669, #0284c7); padding: 20px; color: #ffffff;">
-                    <h2 style="margin: 0; font-size: 20px;">JobBlitz Autonomous Digest</h2>
-                    <p style="margin: 5px 0 0; opacity: 0.9; font-size: 13px;">Hourly Autopilot Run • Pune & Dubai GenAI Targets</p>
+                    <h2 style="margin: 0; font-size: 20px;">JobBlitz Autonomous Digest ({mode_label} · {outcome_label})</h2>
+                    <p style="margin: 5px 0 0; opacity: 0.9; font-size: 13px;">{target_locs} · {target_roles} (&le;{max_age_days}d)</p>
                 </div>
                 <div style="padding: 20px;">
                     <div style="display: flex; gap: 10px; margin-bottom: 20px;">
                         <div style="background-color: #0f172a; padding: 12px; border-radius: 8px; flex: 1; text-align: center; border: 1px solid #334155;">
-                            <span style="display: block; font-size: 11px; color: #94a3b8;">Fresh Jobs (&le;20d)</span>
+                            <span style="display: block; font-size: 11px; color: #94a3b8;">Fresh Jobs (&le;{max_age_days}d)</span>
                             <strong style="font-size: 18px; color: #f8fafc;">{jobs_scraped}</strong>
                         </div>
                         <div style="background-color: #0f172a; padding: 12px; border-radius: 8px; flex: 1; text-align: center; border: 1px solid #334155;">
-                            <span style="display: block; font-size: 11px; color: #94a3b8;">Applications Processed</span>
-                            <strong style="font-size: 18px; color: #10b981;">{jobs_targeted}</strong>
+                            <span style="display: block; font-size: 11px; color: #94a3b8;">Applied / Uncertain / Failed</span>
+                            <strong style="font-size: 16px; color: #10b981;">{applied_cnt} / {uncertain_cnt} / {failed_cnt}</strong>
                         </div>
                         <div style="background-color: #0f172a; padding: 12px; border-radius: 8px; flex: 1; text-align: center; border: 1px solid #334155;">
                             <span style="display: block; font-size: 11px; color: #94a3b8;">Already In Ledger</span>
@@ -476,9 +529,9 @@ class HourlyApplyCron:
                                 "color": 0x10b981 if jobs_targeted > 0 else 0x06b6d4,
                                 "description": f"**Applications Processed:** `{jobs_targeted}` | **Fresh Scanned:** `{jobs_scraped}`\n**Skipped (Ledger):** `{skipped}` | **Blacklisted:** `{excluded_skipped}`\n\n### Application Results:\n{app_desc}",
                                 "fields": [
-                                    {"name": "🎯 Target Locations", "value": "Pune (18-21+ LPA) • Dubai (AED 18K-22K)", "inline": True},
-                                    {"name": "⚙️ Execution", "value": "Windows Proactor Headless", "inline": True},
-                                    {"name": "👤 Candidate", "value": ProfileRepository().load().get("personal", {}).get("full_name", ""), "inline": True}
+                                    {"name": "🎯 Target Locations", "value": target_locs, "inline": True},
+                                    {"name": "💼 Roles", "value": target_roles[:200], "inline": True},
+                                    {"name": "⚙️ Execution", "value": f"{mode_label} ({outcome_label}, {max_age_days}d)", "inline": True}
                                 ],
                                 "footer": {"text": "Antigravity Autonomous JobBlitz"},
                                 "timestamp": datetime.now(timezone.utc).isoformat()
