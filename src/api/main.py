@@ -610,95 +610,136 @@ async def sync_resume_to_naukri_api():
 # =============================================================================
 # NAUKRI MULTI-PATH AUTO-APPLY ROUTES
 # =============================================================================
-async def _execute_naukri_apply(
-    job_url: str,
-    location: str,
-    dry_run: bool,
-    excluded_companies: Optional[List[str]] = None
-) -> Dict[str, Any]:
-    engine = NaukriAutoApplyEngine(headless=True, dry_run=dry_run)
-    result = await engine.apply_to_job(
-        job_url=job_url,
-        location=location,
-        dry_run=dry_run,
-        excluded_companies=excluded_companies
-    )
-    proof_p = result.get("proof_screenshot")
-    if proof_p:
-        result["proof_screenshot"] = private_asset_url(proof_p)
-    return result
-
-
 @app.post("/api/naukri/auto-apply")
 async def naukri_auto_apply_api(req: NaukriApplyRequest):
-    """Execute 3-Path Naukri Auto-Apply Engine using a job-level SQLite lease."""
-    import uuid as _uuid
-    from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
-    from src.core.db.store import claim_specific_job, classify_job_block_status, complete_job_lease, resolve_canonical_job_id
+    """Execute 3-Path Naukri Auto-Apply Engine via the shared leased apply pipeline."""
+    from src.automation.apply_cycle_helper import execute_leased_apply_cycle, filter_unapplied_jobs
+    from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+    from src.automation.naukri_scraper import NaukriJobScraper
+    from src.core.db.store import (
+        classify_job_block_status,
+        list_queue_items,
+        load_portal_quota_state,
+        mark_portal_quota_notified,
+        resolve_canonical_job_id,
+    )
+    from src.core.locks import is_shutting_down
     from src.core.user_context import user_id
+
     logger.info(
         f"API Route: POST /api/naukri/auto-apply | URL: {req.job_url} | Location: {req.location} | "
         f"DryRun: {req.dry_run} | Excluded: {req.excluded_companies}"
     )
-    uid = user_id()
-    job_key = resolve_canonical_job_id(uid, url=req.job_url, portal="naukri")
-    worker_id = f"direct_apply:{_uuid.uuid4().hex[:8]}"
-    claim = claim_specific_job(
-        uid,
-        job_key,
-        worker_id=worker_id,
-        lease_seconds=300,
-        portal="naukri",
-        source_workflow="direct_apply",
-        payload={"url": req.job_url, "location": req.location},
-        dry_run=req.dry_run,
-    )
-    if claim is None:
-        block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
-        return JSONResponse(
-            status_code=409,
-            content={"status": block_status, "message": block_message},
-        )
-    try:
-        result = await run_with_lease_heartbeat(
-            uid=uid,
-            queue_id=claim["queue_id"],
-            worker_id=worker_id,
-            coro=safe_playwright_exec(
-                _execute_naukri_apply,
-                req.job_url,
-                req.location,
-                req.dry_run,
-                req.excluded_companies,
-            ),
-            lease_seconds=300,
-            heartbeat_interval=60.0,
-        )
-        from src.automation.submission_state import classify_outcome
-        from src.core.locks import is_shutting_down
 
-        _, q_status, err_msg, _ = classify_outcome(
-            result if isinstance(result, dict) else None,
+    url_ok, clean_url, canonical_id, url_err = _validate_naukri_probe_url(req.job_url)
+    if not url_ok or not clean_url or not canonical_id:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "failed", "error_type": "invalid_naukri_url", "message": url_err},
+        )
+
+    if is_shutting_down():
+        return JSONResponse(
+            status_code=503,
+            content={"status": "shutdown", "message": "Server shutting down before Naukri apply attempt."},
+        )
+
+    uid = user_id()
+    job_key = resolve_canonical_job_id(uid, url=clean_url, portal="naukri") or canonical_id
+
+    if not req.dry_run:
+        quota_state = load_portal_quota_state(uid, "naukri")
+        if quota_state.get("blocked"):
+            mark_portal_quota_notified(uid, "naukri")
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "quota_blocked",
+                    "quota_blocked": True,
+                    "message": quota_state.get("message") or "Naukri daily application quota is currently blocked.",
+                },
+            )
+
+    from src.core.profile_repository import ProfileRepository
+    effective_excluded = (
+        req.excluded_companies
+        if req.excluded_companies is not None
+        else (ProfileRepository().load().get("excluded_companies") or [])
+    )
+
+    scraper = NaukriJobScraper(headless=True)
+    ledger = scraper.load_applied_ledger()
+    job_entry = {
+        "job_id": job_key,
+        "title": "",
+        "company": "",
+        "url": clean_url,
+        "location": "",
+        "portal": "naukri",
+    }
+    unapplied, _, _ = filter_unapplied_jobs(
+        [job_entry],
+        ledger,
+        dry_run=req.dry_run,
+        excluded_companies=effective_excluded,
+        portal_label="Naukri",
+    )
+    active_leased = any(
+        str(q.get("job_id") or "") == str(job_key) and str(q.get("portal") or "naukri").lower() == "naukri"
+        for q in list_queue_items(uid, statuses=("leased",))
+    )
+    if not unapplied or active_leased:
+        block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
+        return JSONResponse(status_code=409, content={"status": block_status, "message": block_message})
+
+    async def _run_manual_naukri_apply() -> list[Dict[str, Any]]:
+        engine = NaukriAutoApplyEngine(headless=True, dry_run=req.dry_run)
+
+        async def _apply_fn(job_obj: Dict[str, Any]) -> Dict[str, Any]:
+            return await engine.apply_to_job(
+                job_url=job_obj.get("url", clean_url),
+                location=req.location,
+                dry_run=req.dry_run,
+                excluded_companies=effective_excluded,
+                job_info=job_obj,
+            )
+
+        applied_results, _ = await execute_leased_apply_cycle(
+            apply_queue=[job_entry],
+            ledger=ledger,
             dry_run=req.dry_run,
-            is_shutdown=is_shutting_down(),
+            excluded_companies=effective_excluded,
+            portal="naukri",
+            source_workflow="direct_apply",
+            apply_fn=_apply_fn,
+            record_fn=scraper._record_ledger_entry,
+            delay_seconds=0.0,
         )
-        complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
-        return result
-    except LeaseLostError as exc:
-        return JSONResponse(status_code=409, content={"status": "uncertain", "message": str(exc)})
+        return applied_results
+
+    try:
+        applied_results = await safe_playwright_exec(_run_manual_naukri_apply)
     except asyncio.CancelledError:
-        complete_job_lease(
-            uid,
-            claim["queue_id"],
-            worker_id,
-            "uncertain",
-            error_message="Direct apply cancelled mid-flight; status uncertain until reconciled.",
-        )
         raise
     except Exception as e:
-        complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(e))
         logger.error(f"Naukri auto-apply failed: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    if not applied_results:
+        if is_shutting_down():
+            return JSONResponse(
+                status_code=503,
+                content={"status": "shutdown", "message": "Deferred cleanly during server shutdown (pre-submission)."},
+            )
+        block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
+        return JSONResponse(status_code=409, content={"status": block_status, "message": block_message})
+
+    result = dict(applied_results[0].get("result") or {})
+    result.setdefault("job_id", job_key)
+    proof_p = result.get("proof_screenshot")
+    if proof_p:
+        result["proof_screenshot"] = private_asset_url(proof_p)
+    return result
 
 
 async def _execute_scrape_and_apply(

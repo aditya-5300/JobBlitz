@@ -265,8 +265,17 @@ class NaukriAutoApplyEngine:
             generic_names = {"", "Enterprise AI", "Target Company", "Target Employer"}
             resolved_company = passed_company if passed_company not in generic_names else (comp_name or "Target Company")
 
-            if excluded_companies and (comp_name or resolved_company):
-                for check_comp in {c for c in (comp_name, resolved_company) if c}:
+            if excluded_companies:
+                if not comp_name and passed_company in generic_names:
+                    logger.warning("[NAUKRI-BLACKLIST] Company metadata missing while exclusion blacklist is active; aborting pre-submission.")
+                    result["path"] = "missing_company_metadata"
+                    result["status"] = "failed"
+                    result["error_type"] = "missing_company_metadata"
+                    result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                    result["clicked_apply"] = False
+                    result["message"] = "Company name missing on target page while exclusion blacklist is active."
+                    return result
+                for check_comp in {c for c in (comp_name, resolved_company) if c and c not in generic_names}:
                     if ProfileRepository.is_company_excluded(check_comp, excluded_companies):
                         logger.warning(
                             f"[EXCLUDED] Aborting application: Company '{check_comp}' is in exclusion blacklist."
@@ -276,20 +285,79 @@ class NaukriAutoApplyEngine:
                         result["message"] = f"Company '{check_comp}' matches candidate's company exclusion blacklist."
                         return result
 
-            # 1. Check if already applied
-            already_applied = await self._check_already_applied(page)
-            if already_applied:
+            # Extract job card details for target-bound identity check BEFORE already_applied
+            title_el = await page.query_selector("h1.jd-header-title, .styles_jd-header-title__rZwM1, [class*='jd-header-title']")
+            dom_title = (await title_el.inner_text()).strip() if title_el else ""
+            passed_title = str(passed_job_info.get("title") or "").strip()
+            if passed_title and dom_title and passed_title.lower() not in dom_title.lower() and dom_title.lower() not in passed_title.lower():
+                logger.warning(f"[NAUKRI-IDENTITY] Title mismatch: expected '{passed_title}', found '{dom_title}'")
+                result["path"] = "identity_mismatch"
+                result["status"] = "failed"
+                result["error_type"] = "identity_mismatch"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = f"Job title mismatch on target page ('{dom_title}' != '{passed_title}')."
+                return result
+            if passed_company not in generic_names and comp_name and passed_company.lower() not in comp_name.lower() and comp_name.lower() not in passed_company.lower():
+                logger.warning(f"[NAUKRI-IDENTITY] Company mismatch: expected '{passed_company}', found '{comp_name}'")
+                result["path"] = "identity_mismatch"
+                result["status"] = "failed"
+                result["error_type"] = "identity_mismatch"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = f"Company mismatch on target page ('{comp_name}' != '{passed_company}')."
+                return result
+
+            # 1. Check if already applied (scoped, target-bound; ambiguous state neither submits nor permanently excludes)
+            already_state = await self._assess_already_applied(page)
+            if already_state == "already_applied":
                 logger.info("Job listing is already applied. Skipping.")
                 result["path"] = "already_applied"
                 result["status"] = "skipped"
                 result["message"] = "Application was already submitted previously."
                 result["proof_screenshot"] = None
                 return result
+            if already_state == "ambiguous":
+                logger.warning("[NAUKRI-ALREADY-APPLIED] Ambiguous already-applied state alongside active Apply control; aborting without permanent exclusion.")
+                result["path"] = "ambiguous_already_applied"
+                result["status"] = "failed"
+                result["error_type"] = "ambiguous_already_applied"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = "Ambiguous already-applied indicator alongside active Apply button; not submitted and not permanently excluded."
+                result["proof_screenshot"] = None
+                return result
 
-            # Extract job card details for metadata tracking
-            title_el = await page.query_selector("h1.jd-header-title, .styles_jd-header-title__rZwM1, [class*='jd-header-title']")
-            dom_title = (await title_el.inner_text()).strip() if title_el else ""
-            passed_title = str(passed_job_info.get("title") or "").strip()
+            # Scoped JD eligibility check (experience & location) before clicking Apply
+            jd_loc = str(passed_job_info.get("location") or "").strip()
+            jd_exp = str(passed_job_info.get("experience") or "").strip()
+            try:
+                loc_el = await page.query_selector(".styles_jhc__loc___Du2H, [class*='jhc__loc'], .jd-header .loc, .jd-header-loc")
+                if loc_el and await loc_el.is_visible():
+                    jd_loc = (await loc_el.inner_text()).strip() or jd_loc
+            except Exception:
+                pass
+            try:
+                exp_el = await page.query_selector(".styles_jhc__exp__k_giM, [class*='jhc__exp'], .jd-header .exp, .jd-header-exp")
+                if exp_el and await exp_el.is_visible():
+                    jd_exp = (await exp_el.inner_text()).strip() or jd_exp
+            except Exception:
+                pass
+            if jd_loc or jd_exp:
+                profile = ProfileRepository().load()
+                eligible, reason = NaukriJobScraper._is_job_relevant(
+                    jd_loc, jd_exp, profile, target_location=location
+                )
+                if not eligible:
+                    logger.info(f"[NAUKRI-ELIGIBILITY] Skipping ineligible job: {reason}")
+                    result["path"] = "ineligible_jd"
+                    result["status"] = "skipped"
+                    result["error_type"] = "ineligible_jd"
+                    result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                    result["clicked_apply"] = False
+                    result["message"] = f"Job does not match candidate eligibility criteria: {reason}"
+                    return result
+
             job_title = passed_title or dom_title or "GenAI Developer"
             nums = re.findall(r"\d{10,}", job_url)
             job_id = str(passed_job_info.get("job_id") or (nums[-1] if nums else abs(hash(job_url))))
@@ -660,23 +728,67 @@ class NaukriAutoApplyEngine:
             ),
         }
 
-    async def _check_already_applied(self, page: Page) -> bool:
-        """Check if listing shows an 'Already Applied' badge or button."""
-        selectors = [
+    async def _assess_already_applied(self, page: Page) -> str:
+        """Assess target-bound already-applied state: 'already_applied', 'ambiguous', or 'not_applied'."""
+        # Preserve compatibility when tests mock _check_already_applied directly.
+        if type(self)._check_already_applied is not NaukriAutoApplyEngine._check_already_applied or (
+            "_check_already_applied" in getattr(self, "__dict__", {})
+        ):
+            return "already_applied" if await self._check_already_applied(page) else "not_applied"
+        return await self._evaluate_already_applied_dom(page)
+
+    async def _evaluate_already_applied_dom(self, page: Page) -> str:
+        """Inspect scoped JD apply-header controls for target-bound already-applied evidence."""
+        scoped_selectors = [
+            "button#already-applied",
+            "button.already-applied",
+            ".jd-header button:has-text('Already Applied')",
+            ".jd-header span:has-text('Already Applied')",
+            "[class*='jhc__apply'] button:has-text('Already Applied')",
+            "[class*='jhc__apply'] span:has-text('Already Applied')",
+            "[class*='jhc__apply'] :is(button, span, div):has-text('You have already applied')",
+            ".jd-header .already-applied",
+            "[class*='jd-header'] button:has-text('Already Applied')",
+            "[class*='jd-header'] span:has-text('Already Applied')",
             "button:has-text('Already Applied')",
             "span:has-text('Already Applied')",
-            ".already-applied",
-            "div:has-text('You have already applied')",
-            ".applied-tag",
         ]
-        for sel in selectors:
+        matched_target = False
+        for sel in scoped_selectors:
             try:
-                el = await page.query_selector(sel)
-                if el and await el.is_visible():
-                    return True
+                els = await page.query_selector_all(sel)
+                for el in els:
+                    if not await el.is_visible():
+                        continue
+                    txt = " ".join(((await el.inner_text()) or "").split())
+                    if not txt or len(txt) > 80:
+                        continue
+                    low = txt.lower()
+                    if "already applied" not in low and "you have already applied" not in low:
+                        continue
+                    in_sidebar = await el.evaluate(
+                        "e => !!e.closest('.similar-jobs, .sim-jobs, .srp-jobtuple-wrapper, [class*=\"similar\"], [class*=\"recommend\"], [class*=\"sidebar\"]')"
+                    )
+                    if in_sidebar:
+                        continue
+                    matched_target = True
+                    break
+                if matched_target:
+                    break
             except Exception:
                 pass
-        return False
+
+        if not matched_target:
+            return "not_applied"
+
+        active_apply = await self._locate_apply_button(page)
+        if active_apply is not None:
+            return "ambiguous"
+        return "already_applied"
+
+    async def _check_already_applied(self, page: Page) -> bool:
+        """Check if target JD header shows an unambiguous 'Already Applied' badge or button."""
+        return (await self._evaluate_already_applied_dom(page)) == "already_applied"
 
     async def _locate_apply_button(self, page: Page):
         """Find the prominent apply button on the Naukri job listing."""
@@ -693,6 +805,17 @@ class NaukriAutoApplyEngine:
             try:
                 btn = await page.query_selector(sel)
                 if btn and await btn.is_visible():
+                    try:
+                        if await btn.is_disabled():
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        txt = ((await btn.inner_text()) or "").strip().lower()
+                        if "already applied" in txt:
+                            continue
+                    except Exception:
+                        pass
                     return btn
             except Exception:
                 pass

@@ -2126,6 +2126,304 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(seen_limits, [1])
         self.assertEqual(res["jobs_targeted"], 1)
 
+    def _authed_client(self):
+        import uuid as _uuid
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        from src.core.accounts import COOKIE, identify
+
+        client = TestClient(app)
+        email = f"p2446-{_uuid.uuid4().hex[:8]}@example.test"
+        resp = client.post("/api/auth/register", json={"name": "P2446 User", "email": email, "password": "Password123!"})
+        self.assertEqual(resp.status_code, 200)
+        uid = identify(client.cookies.get(COOKIE))["id"]
+        return client, uid
+
+    @staticmethod
+    async def _fake_playwright_exec(fn, *a, **kw):
+        return await fn(*a, **kw)
+
+    def test_44_phase244_6_manual_apply_quota_preblock_and_postclick_quota_block(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.core.db.store import (
+            clear_portal_quota_blocked,
+            get_queue_summary,
+            load_applications,
+            load_portal_quota_state,
+            set_portal_quota_blocked,
+        )
+
+        client, uid = self._authed_client()
+        url = "https://www.naukri.com/job-listings-genai-engineer-9900000044"
+
+        set_portal_quota_blocked(uid, "naukri", reason="daily_quota_expired", message="Quota exhausted earlier")
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_apply:
+            resp = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["status"], "quota_blocked")
+        m_apply.assert_not_called()
+
+        clear_portal_quota_blocked(uid, "naukri")
+
+        async def _post_click_quota(*a, **k):
+            return {
+                "job_url": url,
+                "status": "quota_blocked",
+                "path": "quota_blocked",
+                "quota_blocked": True,
+                "error_type": "daily_quota_expired",
+                "clicked_apply": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                "message": "Naukri daily application quota has expired after click.",
+            }
+
+        with (
+            patch.object(NaukriAutoApplyEngine, "apply_to_job", side_effect=_post_click_quota),
+            patch("src.api.main.safe_playwright_exec", side_effect=self._fake_playwright_exec),
+        ):
+            resp2 = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(resp2.json()["status"], "quota_blocked")
+        self.assertTrue(load_portal_quota_state(uid, "naukri")["blocked"])
+        apps = load_applications(uid, portal="naukri")
+        self.assertEqual(apps["9900000044"]["status"], "uncertain")
+        self.assertEqual(get_queue_summary(uid)["uncertain"], 1)
+
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_apply_after:
+            resp3 = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(resp3.status_code, 409)
+        self.assertEqual(resp3.json()["status"], "quota_blocked")
+        m_apply_after.assert_not_called()
+
+    def test_45_phase244_6_manual_apply_durable_persistence_and_pending_questions(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_PRE_SUBMISSION
+        from src.core.db.store import list_queue_items, load_applications, load_pending_questions, upsert_pending_question
+
+        client, uid = self._authed_client()
+        url1 = "https://www.naukri.com/job-listings-ai-role-9900000045"
+        from config.settings import settings
+
+        async def _confirmed(*a, **k):
+            proof_file = settings.SCREENSHOTS_DIR / "proof_45.png"
+            proof_file.parent.mkdir(parents=True, exist_ok=True)
+            proof_file.write_bytes(b"png")
+            return {
+                "job_url": url1,
+                "status": "applied",
+                "path": "path_1_easy_apply",
+                "clicked_apply": True,
+                "attempt_state": ATTEMPT_CONFIRMED,
+                "proof_screenshot": str(proof_file),
+                "message": "Confirmed live submission.",
+            }
+
+        with (
+            patch.object(NaukriAutoApplyEngine, "apply_to_job", side_effect=_confirmed),
+            patch("src.api.main.safe_playwright_exec", side_effect=self._fake_playwright_exec),
+        ):
+            r1 = client.post("/api/naukri/auto-apply", json={"job_url": url1, "location": "Pune", "dry_run": False})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.json()["status"], "applied")
+        self.assertEqual(r1.json()["proof_screenshot"], "/screenshots/proof_45.png")
+        apps = load_applications(uid, portal="naukri")
+        self.assertEqual(apps["9900000045"]["status"], "applied")
+        self.assertEqual(apps["9900000045"]["attempt_state"], ATTEMPT_CONFIRMED)
+        q_items = {q["job_id"]: q for q in list_queue_items(uid)}
+        self.assertEqual(q_items["9900000045"]["status"], "completed")
+        import os as _os
+        ledger_files = [p for p in Path(_os.environ["JOB_HUNT_STORAGE_ROOT"]).rglob("applied_jobs.json") if uid in str(p)]
+        self.assertTrue(ledger_files)
+        ledger_json = json.loads(ledger_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(ledger_json["9900000045"]["status"], "applied")
+
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_dup:
+            r_dup = client.post("/api/naukri/auto-apply", json={"job_url": url1, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_dup.status_code, 409)
+        m_dup.assert_not_called()
+
+        url2 = "https://www.naukri.com/job-listings-ai-role-9900000046"
+
+        async def _needs_answer(*a, **k):
+            upsert_pending_question(
+                uid, "9900000046",
+                {"portal": "naukri", "company": "AcmeAI", "title": "AI Dev", "job_url": url2, "question_text": "Notice period in days?", "field_type": "text"},
+            )
+            return {
+                "job_url": url2,
+                "status": "needs_user_answer",
+                "path": "path_2_chatbot",
+                "clicked_apply": True,
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "pending_question": "Notice period in days?",
+                "message": "Paused awaiting user answer.",
+            }
+
+        with (
+            patch.object(NaukriAutoApplyEngine, "apply_to_job", side_effect=_needs_answer),
+            patch("src.api.main.safe_playwright_exec", side_effect=self._fake_playwright_exec),
+        ):
+            r2 = client.post("/api/naukri/auto-apply", json={"job_url": url2, "location": "Pune", "dry_run": False})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json()["status"], "needs_user_answer")
+        apps2 = load_applications(uid, portal="naukri")
+        self.assertEqual(apps2["9900000046"]["status"], "needs_user_answer")
+        self.assertIn("9900000046", load_pending_questions(uid))
+        r2_dup = client.post("/api/naukri/auto-apply", json={"job_url": url2, "location": "Pune", "dry_run": False})
+        self.assertEqual(r2_dup.status_code, 409)
+
+    def test_46_phase244_6_manual_apply_uncertain_protection_and_shutdown(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.core.db.store import load_applications
+
+        client, uid = self._authed_client()
+        url = "https://www.naukri.com/job-listings-ai-role-9900000047"
+
+        with patch("src.core.locks.is_shutting_down", return_value=True):
+            r_sd = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_sd.status_code, 503)
+        self.assertEqual(r_sd.json()["status"], "shutdown")
+
+        async def _uncertain(*a, **k):
+            return {
+                "job_url": url,
+                "status": "uncertain",
+                "uncertain": True,
+                "path": "path_1_easy_apply_unconfirmed",
+                "clicked_apply": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                "message": "Clicked Apply without confirmation.",
+            }
+
+        with (
+            patch.object(NaukriAutoApplyEngine, "apply_to_job", side_effect=_uncertain),
+            patch("src.api.main.safe_playwright_exec", side_effect=self._fake_playwright_exec),
+        ):
+            r1 = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(load_applications(uid, portal="naukri")["9900000047"]["status"], "uncertain")
+
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_unc:
+            r2 = client.post("/api/naukri/auto-apply", json={"job_url": url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r2.status_code, 409)
+        self.assertEqual(r2.json()["status"], "uncertain")
+        m_unc.assert_not_called()
+
+    def test_47_phase244_6_manual_apply_url_and_identity_validation(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        client, _ = self._authed_client()
+        for bad_url in (
+            "https://evil.example.com/job-listings-role-123456",
+            "https://www.naukri.com/mnjuser/profile",
+        ):
+            r = client.post("/api/naukri/auto-apply", json={"job_url": bad_url, "location": "Pune", "dry_run": True})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error_type"], "invalid_naukri_url")
+
+        class _El:
+            def __init__(self, txt): self._txt = txt
+            async def is_visible(self): return True
+            async def inner_text(self): return self._txt
+
+        class _Pg:
+            url = "https://www.naukri.com/job-listings-java-dev-9900000048"
+            async def goto(self, *a, **k): return None
+            async def inner_text(self, sel): return "Java Developer Apply"
+            async def query_selector(self, sel):
+                if "comp-name" in sel: return _El("Acme Corp")
+                if "jd-header-title" in sel: return _El("Java Developer")
+                if "jhc__loc" in sel: return _El("Bengaluru")
+                return None
+            async def query_selector_all(self, sel): return []
+
+        class _FakeFactory:
+            def __init__(self, *a, **k): pass
+            async def init_session(self): return None, _Pg()
+            async def close(self): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=True)
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", _FakeFactory),
+            patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch("src.core.profile_repository.ProfileRepository.load", return_value={"personal": {"years_of_experience": 2}, "preferences": {"target_locations": ["Pune"]}}),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            res_id = asyncio.run(eng.apply_to_job(
+                "https://www.naukri.com/job-listings-java-dev-9900000048",
+                location="Pune",
+                dry_run=True,
+                job_info={"title": "GenAI Engineer", "company": "Acme Corp"},
+            ))
+            res_loc = asyncio.run(eng.apply_to_job(
+                "https://www.naukri.com/job-listings-java-dev-9900000048",
+                location="Pune",
+                dry_run=True,
+                job_info={"title": "Java Developer", "company": "Acme Corp"},
+            ))
+        self.assertEqual(res_id["error_type"], "identity_mismatch")
+        self.assertFalse(res_id["clicked_apply"])
+        self.assertEqual(res_loc["error_type"], "ineligible_jd")
+        self.assertFalse(res_loc["clicked_apply"])
+
+    def test_48_phase244_6_already_applied_scoped_vs_sidebar_and_ambiguous(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        class _Node:
+            def __init__(self, txt, in_sidebar=False, visible=True):
+                self._txt = txt
+                self._in_sidebar = in_sidebar
+                self._visible = visible
+            async def is_visible(self): return self._visible
+            async def inner_text(self): return self._txt
+            async def evaluate(self, js): return self._in_sidebar
+
+        class _Pg:
+            def __init__(self, applied_nodes=None, apply_btn=None):
+                self._applied_nodes = applied_nodes or {}
+                self._apply_btn = apply_btn
+            async def query_selector_all(self, sel):
+                return list(self._applied_nodes.get(sel, []))
+            async def query_selector(self, sel):
+                if sel == "button#apply-button":
+                    return self._apply_btn
+                return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+
+        # 1. Sidebar already-applied card must NOT block main JD with active Apply button
+        pg_sidebar = _Pg(
+            applied_nodes={"span:has-text('Already Applied')": [_Node("Already Applied", in_sidebar=True)]},
+            apply_btn=_Node("Apply"),
+        )
+        self.assertEqual(asyncio.run(eng._assess_already_applied(pg_sidebar)), "not_applied")
+
+        # 2. Oversized page wrapper >80 chars must be ignored
+        pg_large = _Pg(
+            applied_nodes={"span:has-text('Already Applied')": [_Node("You have already applied " + ("x" * 90))]},
+            apply_btn=_Node("Apply"),
+        )
+        self.assertEqual(asyncio.run(eng._assess_already_applied(pg_large)), "not_applied")
+
+        # 3. Scoped JD header Already Applied with NO active Apply button -> confirmed already_applied
+        pg_confirmed = _Pg(
+            applied_nodes={"button:has-text('Already Applied')": [_Node("Already Applied", in_sidebar=False)]},
+            apply_btn=None,
+        )
+        self.assertEqual(asyncio.run(eng._assess_already_applied(pg_confirmed)), "already_applied")
+
+        # 4. Scoped JD header Already Applied WITH active Apply button -> ambiguous (no submit, no permanent exclusion)
+        pg_ambig = _Pg(
+            applied_nodes={"span:has-text('Already Applied')": [_Node("Already Applied", in_sidebar=False)]},
+            apply_btn=_Node("Apply"),
+        )
+        self.assertEqual(asyncio.run(eng._assess_already_applied(pg_ambig)), "ambiguous")
+
 
 if __name__ == "__main__":
     unittest.main()
