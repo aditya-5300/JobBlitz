@@ -2424,6 +2424,151 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         )
         self.assertEqual(asyncio.run(eng._assess_already_applied(pg_ambig)), "ambiguous")
 
+    def test_49_phase244_7_scoped_company_extraction_live_dom_and_blacklist(self):
+        from bs4 import BeautifulSoup
+        from config.settings import settings
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        fixture_path = Path(settings.BASE_DIR) / "tests" / "fixtures" / "naukri_jd_header_031225011725.html"
+        self.assertTrue(fixture_path.exists())
+        soup = BeautifulSoup(fixture_path.read_text(encoding="utf-8"), "html.parser")
+
+        class _BSNode:
+            def __init__(self, tag, visible=True):
+                self._tag = tag
+                self._visible = visible
+            async def is_visible(self): return self._visible
+            async def inner_text(self): return self._tag.get_text("\n", strip=True)
+            async def get_attribute(self, name): return self._tag.get(name, "")
+            async def evaluate(self, js):
+                for cls_part in ("similar-jobs", "sim-jobs", "srp-jobtuple-wrapper", "rating-wrapper", "sidebar"):
+                    if self._tag.find_parent(class_=lambda c: c and cls_part in " ".join(c if isinstance(c, list) else [c])):
+                        return True
+                return False
+
+        class _BSPg:
+            url = "https://www.naukri.com/job-listings-asp-net-angular-developer-senwell-solutions-pune-1-to-3-years-031225011725"
+            async def goto(self, *a, **k): return None
+            async def inner_text(self, sel): return "ASP.NET + Angular Developer"
+            async def query_selector_all(self, sel):
+                if "[class*='jd-header-comp-name'] > a" in sel:
+                    out = []
+                    for div in soup.select("[class*='jd-header-comp-name']"):
+                        for child in div.find_all("a", recursive=False):
+                            out.append(_BSNode(child))
+                    return out
+                if "jd-header-comp-name" in sel:
+                    return [_BSNode(el) for el in soup.select("[class*='jd-header-comp-name']")]
+                return []
+            async def query_selector(self, sel):
+                if "jd-header-title" in sel:
+                    return _BSNode(soup.select_one("h1"))
+                if "jhc__loc" in sel:
+                    return None
+                if "jhc__exp" in sel:
+                    return None
+                return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=True)
+        comp, state = asyncio.run(eng._extract_jd_company_name(_BSPg()))
+        self.assertEqual(state, "ok")
+        self.assertEqual(comp, "Senwell Solutions")
+
+        class _FF:
+            async def init_session(self): return None, _BSPg()
+            async def close(self): return None
+
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FF()),
+            patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            res_bl = asyncio.run(eng.apply_to_job(
+                _BSPg.url, location="Pune", dry_run=False, excluded_companies=["Senwell Solutions"]
+            ))
+        self.assertEqual(res_bl["path"], "excluded_company")
+        self.assertEqual(res_bl["status"], "skipped")
+        self.assertFalse(res_bl["clicked_apply"])
+
+    def test_50_phase244_7_missing_conflicting_and_wrong_identity_company_guards(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        class _Node:
+            def __init__(self, txt, visible=True, in_sidebar=False, href=""):
+                self._txt, self._vis, self._side, self._href = txt, visible, in_sidebar, href
+            async def is_visible(self): return self._vis
+            async def inner_text(self): return self._txt
+            async def get_attribute(self, name): return self._href if name == "href" else ""
+            async def evaluate(self, js): return self._side
+
+        class _Pg:
+            url = "https://www.naukri.com/job-listings-asp-net-developer-senwell-solutions-pune-1-to-3-years-031225011725"
+            def __init__(self, comp_nodes, title="ASP.NET Developer"):
+                self._comp_nodes = comp_nodes
+                self._title = title
+            async def goto(self, *a, **k): return None
+            async def inner_text(self, sel): return self._title
+            async def query_selector_all(self, sel):
+                if "jd-header-comp-name" in sel:
+                    return list(self._comp_nodes)
+                return []
+            async def query_selector(self, sel):
+                if "jd-header-title" in sel:
+                    return _Node(self._title)
+                return None
+
+        class _FF:
+            def __init__(self, pg): self._pg = pg
+            async def init_session(self): return None, self._pg
+            async def close(self): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+
+        # 1. Hidden company node only + active blacklist -> missing_company_metadata (never trusts URL slug)
+        pg_hidden = _Pg([_Node("Senwell Solutions", visible=False)])
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FF(pg_hidden)),
+            patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            r_miss = asyncio.run(eng.apply_to_job(_Pg.url, "Pune", dry_run=False, excluded_companies=["Avasyn IT Solution"]))
+        self.assertEqual(r_miss["error_type"], "missing_company_metadata")
+        self.assertFalse(r_miss["clicked_apply"])
+
+        # 2. Conflicting visible company names in JD header -> ambiguous_company_metadata
+        pg_conf = _Pg([_Node("Senwell Solutions"), _Node("Other Corp")])
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FF(pg_conf)),
+            patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            r_conf = asyncio.run(eng.apply_to_job(_Pg.url, "Pune", dry_run=False))
+        self.assertEqual(r_conf["error_type"], "ambiguous_company_metadata")
+        self.assertFalse(r_conf["clicked_apply"])
+
+        # 3. Wrong job company identity -> identity_mismatch
+        pg_wrong = _Pg([_Node("Wrong Corp")])
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_FF(pg_wrong)),
+            patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            r_wrong = asyncio.run(eng.apply_to_job(
+                _Pg.url, "Pune", dry_run=False, job_info={"title": "ASP.NET Developer", "company": "Senwell Solutions"}
+            ))
+        self.assertEqual(r_wrong["error_type"], "identity_mismatch")
+        self.assertFalse(r_wrong["clicked_apply"])
+
 
 if __name__ == "__main__":
     unittest.main()

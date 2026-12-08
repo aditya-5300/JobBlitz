@@ -253,13 +253,17 @@ class NaukriAutoApplyEngine:
                 result["message"] = "Naukri daily application quota has expired (not submitted)."
                 return result
 
-            # Extract company name scoped to JD header (avoid sidebar/similar-job promo cards)
-            comp_name = ""
-            comp_el = await page.query_selector(
-                "a.comp-name, .jd-header-comp-name a, .jd-header-comp-name, .styles_jd-header-comp-name__MvDUX a"
-            )
-            if comp_el:
-                comp_name = (await comp_el.inner_text()).strip()
+            # Extract company name scoped to JD header (avoid sidebar/similar-job promo cards & hidden/rating nodes)
+            comp_name, comp_state = await self._extract_jd_company_name(page)
+            if comp_state == "ambiguous":
+                logger.warning("[NAUKRI-COMPANY] Conflicting/ambiguous company metadata in JD header; aborting pre-submission.")
+                result["path"] = "ambiguous_company_metadata"
+                result["status"] = "failed"
+                result["error_type"] = "ambiguous_company_metadata"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = "Conflicting company metadata detected in JD header; aborting safely."
+                return result
 
             passed_company = str(passed_job_info.get("company") or "").strip()
             generic_names = {"", "Enterprise AI", "Target Company", "Target Employer"}
@@ -727,6 +731,75 @@ class NaukriAutoApplyEngine:
                 "retaining quota-blocked status."
             ),
         }
+
+    async def _extract_jd_company_name(self, page: Page) -> tuple[str, str]:
+        """Extract visible, target-bound company name from Naukri JD header without sidebar/rating leakage."""
+        selectors = [
+            "[class*='jhc__jd-top-head'] [class*='jd-header-comp-name'] > a",
+            "[class*='jd-header-comp-name'] > a",
+            "a.comp-name",
+            ".jd-header-comp-name > a",
+            ".jd-header-comp-name",
+            "[class*='jd-header-comp-name']",
+        ]
+        found: Dict[str, str] = {}
+        for sel in selectors:
+            els = []
+            try:
+                els = await page.query_selector_all(sel)
+            except Exception:
+                els = []
+            if not els:
+                try:
+                    one = await page.query_selector(sel)
+                    if one is not None:
+                        els = [one]
+                except Exception:
+                    els = []
+
+            for el in els:
+                try:
+                    if not await el.is_visible():
+                        continue
+                except Exception:
+                    pass
+                try:
+                    in_sidebar = await el.evaluate(
+                        "e => !!e.closest('.similar-jobs, .sim-jobs, .srp-jobtuple-wrapper, [class*=\"similar\"], [class*=\"recommend\"], [class*=\"sidebar\"], [class*=\"rating-wrapper\"]')"
+                    )
+                    if in_sidebar:
+                        continue
+                except Exception:
+                    pass
+                try:
+                    href = ((await el.get_attribute("href")) or "").lower()
+                    if "ambitionbox.com" in href:
+                        continue
+                except Exception:
+                    pass
+                try:
+                    raw_txt = (await el.inner_text()) or ""
+                except Exception:
+                    continue
+                first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
+                if not first_line or len(first_line) > 100:
+                    continue
+                low = first_line.lower()
+                if "reviews" in low and any(ch.isdigit() for ch in low):
+                    continue
+                if low in {"target company", "target employer", "enterprise ai"}:
+                    continue
+                found.setdefault(low, first_line)
+
+            # Once link-level selector(s) yield a valid company, don't mix with outer container selectors
+            if found and sel.endswith("> a"):
+                break
+
+        if len(found) > 1:
+            return "", "ambiguous"
+        if len(found) == 1:
+            return next(iter(found.values())), "ok"
+        return "", "missing"
 
     async def _assess_already_applied(self, page: Page) -> str:
         """Assess target-bound already-applied state: 'already_applied', 'ambiguous', or 'not_applied'."""
