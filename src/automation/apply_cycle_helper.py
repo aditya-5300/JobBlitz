@@ -261,6 +261,8 @@ async def execute_leased_apply_cycle(
                             dry_run=dry_run,
                             applied_at=datetime.now().isoformat(),
                             proof_screenshot=res.get("proof_screenshot"),
+                            path=res.get("path", "quota_blocked"),
+                            attempt_state=attempt_state,
                         )
                         unc_entry = {
                             **job,
@@ -327,6 +329,8 @@ async def execute_leased_apply_cycle(
                     dry_run=dry_run,
                     applied_at=entry["applied_at"],
                     proof_screenshot=entry.get("proof_screenshot"),
+                    path=entry.get("path"),
+                    attempt_state=attempt_state,
                 )
                 lease_closed = True
                 ledger = record_fn(jid, entry)

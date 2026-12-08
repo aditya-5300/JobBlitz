@@ -369,6 +369,8 @@ def _mark_application_uncertain_in_session(
     applied_at: Optional[str] = None,
     proof_screenshot: Optional[str] = None,
     source_workflow: Optional[str] = None,
+    path: Optional[str] = None,
+    attempt_state: Optional[str] = None,
 ) -> None:
     """Flag ambiguous/interrupted submissions uncertain while preserving prior history metadata."""
     rec = s.execute(
@@ -397,6 +399,10 @@ def _mark_application_uncertain_in_session(
             job_data["proof_screenshot"] = proof_screenshot
         if source_workflow:
             job_data["source_workflow"] = source_workflow
+        if path:
+            job_data["path"] = path
+        if attempt_state:
+            job_data["attempt_state"] = attempt_state
         s.add(_build_app_record(uid, job_id, job_data, portal=portal))
         return
 
@@ -426,6 +432,11 @@ def _mark_application_uncertain_in_session(
         raw["proof_screenshot"] = proof_screenshot
     if source_workflow:
         raw["source_workflow"] = source_workflow
+    if path and (not rec.path or rec.path == "unknown"):
+        rec.path = str(path)[:64]
+        raw["path"] = path
+    if attempt_state:
+        raw["attempt_state"] = attempt_state
     rec.status = "uncertain"
     rec.uncertain = True
     rec.error_message = reason
@@ -1132,6 +1143,8 @@ def complete_job_lease(
     applied_at: Optional[str] = None,
     proof_screenshot: Optional[str] = None,
     requeue_on_shutdown: bool = False,
+    path: Optional[str] = None,
+    attempt_state: Optional[str] = None,
 ) -> bool:
     """Release a job-level lease after verifying active ownership (rejects stale workers)."""
     now = utc_now()
@@ -1163,6 +1176,8 @@ def complete_job_lease(
                 applied_at=applied_at,
                 proof_screenshot=proof_screenshot,
                 source_workflow=item.source_workflow,
+                path=path,
+                attempt_state=attempt_state,
             )
         return True
 

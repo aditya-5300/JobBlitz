@@ -2569,6 +2569,270 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(r_wrong["error_type"], "identity_mismatch")
         self.assertFalse(r_wrong["clicked_apply"])
 
+    def test_51_phase244_8_real_browser_manual_apply_ui_rendering(self):
+        from playwright.async_api import async_playwright
+        from config.settings import settings
+
+        html_src = (Path(settings.BASE_DIR) / "src" / "api" / "templates" / "index.html").read_text(encoding="utf-8")
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page()
+                page_errors = []
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                alerts = []
+                page.on("dialog", lambda d: (alerts.append(d.message), asyncio.create_task(d.dismiss())))
+
+                calls = {"pending": 0, "history": 0, "workday": 0}
+                mode_state = {"case": "applied"}
+
+                async def _route(route):
+                    req = route.request
+                    u = req.url
+                    if "tailwindcss" in u:
+                        await route.fulfill(status=200, content_type="application/javascript", body="window.tailwind = { config: {} };")
+                        return
+                    if u == "http://127.0.0.1:9999/":
+                        await route.fulfill(status=200, content_type="text/html", body=html_src)
+                        return
+                    if "/api/naukri/pending-questions" in u:
+                        calls["pending"] += 1
+                        await route.fulfill(status=200, content_type="application/json", body='{"pending": []}')
+                        return
+                    if "/api/naukri/applied-jobs" in u:
+                        calls["history"] += 1
+                        await route.fulfill(status=200, content_type="application/json", body='{"applied": {}}')
+                        return
+                    if "/api/naukri/auto-apply" in u:
+                        c = mode_state["case"]
+                        if c == "applied":
+                            await route.fulfill(status=200, content_type="application/json", body='{"status":"applied","path":"path_1_easy_apply","message":"Applied OK","proof_screenshot":"/screenshots/proof_51.png"}')
+                        elif c == "uncertain":
+                            await route.fulfill(status=200, content_type="application/json", body='{"status":"uncertain","path":"path_2_in_app_questionnaire","message":"Stalled safely"}')
+                        elif c == "busy_job":
+                            await route.fulfill(status=409, content_type="application/json", body='{"status":"busy_job","message":"Active lease"}')
+                        elif c == "needs_user_answer":
+                            await route.fulfill(status=200, content_type="application/json", body='{"status":"needs_user_answer","path":"path_2_in_app_questionnaire","message":"Answer needed"}')
+                        else:
+                            await route.fulfill(status=500, content_type="application/json", body='{"status":"error","message":"Server error"}')
+                        return
+                    if "/api/auto-apply/run" in u:
+                        calls["workday"] += 1
+                        await route.fulfill(status=200, content_type="application/json", body='{"status":"applied","path":"path_3_external_ats","ats_type":"workday","message":"Workday OK"}')
+                        return
+                    await route.fulfill(status=200, content_type="application/json", body="{}")
+
+                await page.add_init_script("window.tailwind = { config: {} };")
+                await page.route("**/*", _route)
+                await page.goto("http://127.0.0.1:9999/", wait_until="domcontentloaded")
+                await page.wait_for_function("() => typeof runAutoApply === 'function'")
+                await page.click("summary:has-text('Manual Single URL Tester')")
+
+                for case_name, target_url in (
+                    ("applied", "https://www.naukri.com/job-listings-net-1000000051"),
+                    ("uncertain", "https://www.naukri.com/job-listings-net-1000000051"),
+                    ("busy_job", "https://www.naukri.com/job-listings-net-1000000051"),
+                    ("needs_user_answer", "https://www.naukri.com/job-listings-net-1000000051"),
+                    ("error", "https://www.naukri.com/job-listings-net-1000000051"),
+                    ("workday", "http://127.0.0.1:9999/demo/ats"),
+                ):
+                    mode_state["case"] = case_name
+                    await page.fill("#apply-url", target_url)
+                    await page.click("#btn-run-autoapply")
+                    await page.wait_for_function("() => !document.getElementById('btn-run-autoapply').disabled")
+                    st_txt = await page.inner_text("#apply-execution-status")
+                    if case_name == "applied":
+                        self.assertIn("applied:", st_txt)
+                        img_src = await page.get_attribute("#autoapply-screenshot-container img", "src")
+                        self.assertEqual(img_src, "/screenshots/proof_51.png")
+                    elif case_name == "workday":
+                        self.assertIn("applied:", st_txt)
+                    else:
+                        self.assertIn(f"{case_name}:", st_txt)
+
+                await browser.close()
+                self.assertEqual(page_errors, [])
+                self.assertGreaterEqual(calls["pending"], 6)
+                self.assertGreaterEqual(calls["history"], 6)
+                self.assertEqual(calls["workday"], 1)
+                self.assertGreaterEqual(len(alerts), 4)
+
+        asyncio.run(_run())
+
+    def test_52_phase244_8_real_browser_path2_radio_checkbox_and_disabled_save(self):
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_CONFIRMED
+
+        drawer_html = """<!doctype html><html><body>
+        <h1 class="styles_jd-header-title__rZwM1">Dot Net Developer</h1>
+        <div class="styles_jd-header-comp-name__MvqAI"><a href="https://www.naukri.com/acme">Acme Corp</a></div>
+        <div class="chatbot_Drawer">
+          <div class="botMsg"><span id="qprompt">Are you willing to relocate to Pune?</span></div>
+          <div id="step1">
+            <div class="ssrc__radio-btn-container">
+              <input type="radio" id="opt_yes" name="reloc" value="Yes" onchange="enableSave()" />
+              <label class="ssrc__label" for="opt_yes">Yes</label>
+            </div>
+            <div class="ssrc__radio-btn-container">
+              <input type="radio" id="opt_no" name="reloc" value="No" onchange="enableSave()" />
+              <label class="ssrc__label" for="opt_no">No</label>
+            </div>
+          </div>
+          <div id="step2" style="display:none">
+            <label><input type="checkbox" id="cb_pune" value="Pune" />Pune</label>
+          </div>
+          <div class="sendMsgbtn_container">
+            <div id="saveDiv" class="sendMsg disabled" aria-disabled="true" onclick="advanceStep()">Save</div>
+          </div>
+          <div id="doneBanner" class="apply-message" style="display:none">Applied to Dot Net Developer at Acme Corp</div>
+        </div>
+        <script>
+          let step = 1;
+          function enableSave() {
+            const btn = document.getElementById('saveDiv');
+            btn.classList.remove('disabled');
+            btn.setAttribute('aria-disabled', 'false');
+          }
+          function advanceStep() {
+            const btn = document.getElementById('saveDiv');
+            if (btn.classList.contains('disabled') || btn.getAttribute('aria-disabled') === 'true') return;
+            if (step === 1 && document.getElementById('opt_yes').checked) {
+              step = 2;
+              document.getElementById('step1').style.display = 'none';
+              setTimeout(() => {
+                document.getElementById('qprompt').innerText = 'Select preferred city?';
+                document.getElementById('step2').style.display = 'block';
+              }, 200);
+            } else if (step === 2 && document.getElementById('cb_pune').checked) {
+              step = 3;
+              document.getElementById('step2').style.display = 'none';
+              document.getElementById('doneBanner').style.display = 'block';
+            }
+          }
+        </script></body></html>"""
+
+        disabled_html = """<!doctype html><html><body>
+        <div class="chatbot_Drawer">
+          <div class="botMsg"><span>Are you willing to relocate to Pune?</span></div>
+          <div class="ssrc__radio-btn-container">
+            <input type="radio" id="opt_yes" name="reloc" value="Yes" />
+            <label class="ssrc__label" for="opt_yes">Yes</label>
+          </div>
+          <div class="sendMsgbtn_container">
+            <div id="saveDiv" class="sendMsg disabled" aria-disabled="true" onclick="window.__clickedDisabled = true;">Save</div>
+          </div>
+        </div></body></html>"""
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        job_info = {"job_id": "9900000052", "title": "Dot Net Developer", "company": "Acme Corp"}
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(drawer_html)
+                with patch.object(
+                    eng.profile_repo,
+                    "get_answer_details",
+                    side_effect=[{"is_known": True, "answer": "Yes"}, {"is_known": True, "answer": "Pune"}],
+                ):
+                    res_ok = await eng._execute_path_2_questionnaire(
+                        page, is_dubai=False, dry_run=False, timestamp="t52a", job_info=job_info
+                    )
+                self.assertEqual(res_ok["status"], "applied")
+                self.assertEqual(res_ok["attempt_state"], ATTEMPT_CONFIRMED)
+                self.assertEqual(len(res_ok["questions_answered"]), 2)
+
+                page2 = await browser.new_page()
+                await page2.set_content(disabled_html)
+                with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
+                    res_dis = await eng._execute_path_2_questionnaire(
+                        page2, is_dubai=False, dry_run=False, timestamp="t52b", job_info=job_info
+                    )
+                clicked_disabled = await page2.evaluate("() => !!window.__clickedDisabled")
+                await browser.close()
+                self.assertEqual(res_dis["status"], "failed")
+                self.assertFalse(res_dis["clicked_apply"])
+                self.assertFalse(clicked_disabled)
+                self.assertTrue(res_dis.get("proof_screenshot"))
+                self.assertTrue(Path(res_dis["proof_screenshot"]).exists())
+
+        asyncio.run(_run())
+
+    def test_53_phase244_8_sqlite_json_path_parity_for_uncertain(self):
+        from src.automation.apply_cycle_helper import execute_leased_apply_cycle
+        from src.automation.naukri_scraper import NaukriJobScraper
+        from src.automation.submission_state import ATTEMPT_SUBMITTED_UNCONFIRMED
+
+        scraper = NaukriJobScraper(headless=True)
+        job = {"job_id": "9900000053", "title": "Dot Net Dev", "company": "Acme", "url": "https://www.naukri.com/job-listings-dot-net-9900000053", "portal": "naukri"}
+
+        async def _stalled(_job):
+            return {
+                "path": "path_2_in_app_questionnaire",
+                "status": "uncertain",
+                "uncertain": True,
+                "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                "clicked_apply": True,
+                "message": "Questionnaire stalled.",
+            }
+
+        asyncio.run(execute_leased_apply_cycle(
+            apply_queue=[job],
+            ledger={},
+            portal="naukri",
+            source_workflow="direct_apply",
+            dry_run=False,
+            excluded_companies=[],
+            apply_fn=_stalled,
+            record_fn=scraper._record_ledger_entry,
+            delay_seconds=0.0,
+        ))
+        apps = load_applications(self.uid, portal="naukri")
+        self.assertEqual(apps["9900000053"]["status"], "uncertain")
+        self.assertEqual(apps["9900000053"]["path"], "path_2_in_app_questionnaire")
+        self.assertEqual(apps["9900000053"]["attempt_state"], ATTEMPT_SUBMITTED_UNCONFIRMED)
+        ledger = scraper.load_applied_ledger()
+        self.assertEqual(ledger["9900000053"]["path"], "path_2_in_app_questionnaire")
+
+    def test_54_phase244_8_adversarial_hidden_radio_fieldset_and_unmatched_option(self):
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg1 = await b.new_page()
+                await pg1.set_content(
+                    "<div class='chatbot_Drawer'><div class='botMsg'><span>Relocate?</span></div>"
+                    "<div class='ssrc__radio-btn-container'><input type='radio' id='r1' style='display:none' />"
+                    "<label class='ssrc__label' for='r1'>Yes</label></div>"
+                    "<fieldset disabled><button>Save</button></fieldset></div>"
+                )
+                with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
+                    r1 = await eng._execute_path_2_questionnaire(pg1, is_dubai=False, dry_run=False, timestamp="t54a")
+                self.assertEqual(r1["status"], "failed")
+                self.assertFalse(r1["clicked_apply"])
+                self.assertTrue(await pg1.is_checked("#r1"))
+
+                pg2 = await b.new_page()
+                await pg2.set_content(
+                    "<div class='chatbot_Drawer'><div class='botMsg'><span>Relocate?</span></div>"
+                    "<label class='ssrc__label'><input type='radio' />Yes</label><button>Save</button></div>"
+                )
+                with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Maybe"}):
+                    r2 = await eng._execute_path_2_questionnaire(pg2, is_dubai=False, dry_run=False, timestamp="t54b")
+                self.assertEqual(r2["error_type"], "path2_selection_failed")
+                self.assertFalse(r2["clicked_apply"])
+                self.assertTrue(Path(r2["proof_screenshot"]).exists())
+                await b.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

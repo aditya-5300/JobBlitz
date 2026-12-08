@@ -1095,6 +1095,18 @@
                             <button id="btn-run-autoapply" onclick="runAutoApply()" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg font-semibold text-xs transition">
                                 Test Single Application URL
                             </button>
+                            <div id="apply-execution-card" class="hidden p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span id="apply-detected-path" class="font-bold text-slate-300 px-2 py-0.5 rounded bg-slate-900 border border-slate-700">Ready</span>
+                                </div>
+                                <div id="apply-execution-status" class="text-[11px] text-slate-300"></div>
+                                <div id="apply-qa-summary" class="hidden space-y-1 pt-1">
+                                    <div id="apply-qa-list" class="space-y-1"></div>
+                                </div>
+                                <div id="apply-auth-summary" class="hidden text-[11px] text-purple-300">
+                                    <span id="apply-auth-text"></span>
+                                </div>
+                            </div>
                         </div>
                         <div id="autoapply-screenshot-container" class="aspect-video bg-black/60 rounded-lg border border-slate-800 flex items-center justify-center text-slate-500 text-xs overflow-hidden">
                             <span>Proof will appear here.</span>
@@ -2477,12 +2489,14 @@
             const qaList = document.getElementById('apply-qa-list');
             const authSummary = document.getElementById('apply-auth-summary');
             const authText = document.getElementById('apply-auth-text');
+            const shotContainer = document.getElementById('autoapply-screenshot-container');
 
             if (card) card.classList.remove('hidden');
             if (pathBadge) pathBadge.innerText = 'Detecting Pathway...';
             if (statusText) statusText.innerText = 'Playwright inspecting application portal...';
             if (qaSummary) qaSummary.classList.add('hidden');
             if (authSummary) authSummary.classList.add('hidden');
+            if (shotContainer) shotContainer.innerHTML = '<span>Awaiting execution output...</span>';
 
             try {
                 const endpoint = url.includes('naukri.com') ? '/api/naukri/auto-apply' : '/api/auto-apply/run';
@@ -2497,47 +2511,49 @@
                     body: JSON.stringify(bodyPayload)
                 });
                 const data = await res.json();
-                if (data.status === 'busy_job' || data.status === 'uncertain' || data.status === 'already_applied') {
-                    statusText.innerText = `${data.status}: ${data.message}`;
-                    document.getElementById('autoapply-status-text').innerText = `Status: ${data.status}`;
-                    alert(data.message);
-                    return;
-                }
+                const displayStatus = data.status || (res.ok ? 'completed' : 'failed');
+                const displayMsg = data.message || (res.ok ? 'Completed' : `Request failed (HTTP ${res.status})`);
 
                 // Format Path Display
-                if (data.path === 'path_1_easy_apply') {
-                    pathBadge.innerText = 'Path 1: 1-Click Easy Apply';
-                    pathBadge.className = 'font-bold text-blue-400 px-2 py-0.5 rounded bg-blue-500/10 border border-blue-500/30';
-                } else if (data.path === 'path_2_in_app_questionnaire') {
-                    pathBadge.innerText = 'Path 2: In-App Questions & Chatbot';
-                    pathBadge.className = 'font-bold text-emerald-400 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30';
-                    if (data.questions_answered && data.questions_answered.length > 0) {
-                        qaSummary.classList.remove('hidden');
-                        qaList.innerHTML = data.questions_answered.map(q => 
-                            `<div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-amber-400 font-semibold">${q.question}:</span> <span class="text-slate-200">${q.answer}</span></div>`
-                        ).join('');
+                if (pathBadge) {
+                    if (data.path === 'path_1_easy_apply') {
+                        pathBadge.innerText = 'Path 1: 1-Click Easy Apply';
+                        pathBadge.className = 'font-bold text-blue-400 px-2 py-0.5 rounded bg-blue-500/10 border border-blue-500/30';
+                    } else if (data.path === 'path_2_in_app_questionnaire') {
+                        pathBadge.innerText = 'Path 2: In-App Questions & Chatbot';
+                        pathBadge.className = 'font-bold text-emerald-400 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30';
+                        if (data.questions_answered && data.questions_answered.length > 0 && qaSummary && qaList) {
+                            qaSummary.classList.remove('hidden');
+                            qaList.innerHTML = data.questions_answered.map(q =>
+                                `<div class="p-1.5 rounded bg-slate-900 border border-slate-800"><span class="text-amber-400 font-semibold">${q.question}:</span> <span class="text-slate-200">${q.answer}</span></div>`
+                            ).join('');
+                        }
+                    } else if (data.path === 'path_3_external_ats') {
+                        pathBadge.innerText = `Path 3: External ATS (${(data.ats_type || 'portal').toUpperCase()})`;
+                        pathBadge.className = 'font-bold text-purple-400 px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/30';
+                        if (authSummary && authText) {
+                            authSummary.classList.remove('hidden');
+                            authText.innerText = `Auth: ${data.auth_status || 'Standard Credentials ()'}`;
+                        }
+                    } else {
+                        pathBadge.innerText = data.path || (data.ats_type ? `ATS: ${data.ats_type}` : displayStatus);
                     }
-                } else if (data.path === 'path_3_external_ats') {
-                    pathBadge.innerText = `Path 3: External ATS (${(data.ats_type || 'portal').toUpperCase()})`;
-                    pathBadge.className = 'font-bold text-purple-400 px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/30';
-                    authSummary.classList.remove('hidden');
-                    authText.innerText = `Auth: ${data.auth_status || 'Standard Credentials ()'}`;
-                } else {
-                    pathBadge.innerText = data.path || (data.ats_type ? `ATS: ${data.ats_type}` : 'Execution Completed');
                 }
 
-                statusText.innerText = `${data.status}: ${data.message || 'Completed'}`;
-                document.getElementById('autoapply-status-text').innerText = `Status: ${data.status}`;
+                if (statusText) statusText.innerText = `${displayStatus}: ${displayMsg}`;
 
-                if (data.proof_screenshot) {
-                    document.getElementById('autoapply-screenshot-container').innerHTML = `
+                if (data.proof_screenshot && shotContainer) {
+                    shotContainer.innerHTML = `
                         <a href="${data.proof_screenshot}" target="_blank" title="Click to view full image">
                             <img src="${data.proof_screenshot}" class="w-full h-full object-contain">
                         </a>
                     `;
                 }
-                await loadPendingQuestions();
-                await loadAppliedJobsHistory(true);
+                if (typeof loadPendingQuestions === 'function') await loadPendingQuestions();
+                if (typeof loadAppliedJobsHistory === 'function') await loadAppliedJobsHistory(true);
+                if (!res.ok || displayStatus === 'busy_job' || displayStatus === 'uncertain' || displayStatus === 'already_applied' || displayStatus === 'quota_blocked' || displayStatus === 'needs_user_answer') {
+                    alert(`${displayStatus}: ${displayMsg}`);
+                }
             } catch (err) {
                 alert("Auto-apply execution error: " + err);
                 if (statusText) statusText.innerText = "Error encountered: " + err;

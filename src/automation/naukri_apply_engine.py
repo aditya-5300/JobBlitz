@@ -1132,6 +1132,9 @@ class NaukriAutoApplyEngine:
                 unchanged_prompt_count += 1
                 if unchanged_prompt_count >= 2:
                     logger.warning(f"Questionnaire stalled on unchanged prompt '{q_text}' ({unchanged_prompt_count} retries); aborting loop safely.")
+                    diag_shot = await self._capture_path2_diagnostic(
+                        page, scope, reason="stalled_unchanged_prompt", timestamp=timestamp, step=step, q_text=q_text
+                    )
                     return {
                         "path": "path_2_in_app_questionnaire",
                         "status": "uncertain" if submitted_in_drawer else "failed",
@@ -1140,6 +1143,7 @@ class NaukriAutoApplyEngine:
                         "clicked_apply": submitted_in_drawer,
                         "message": f"Questionnaire stalled on repeated prompt '{q_text}' without advancing.",
                         "questions_answered": answered_questions,
+                        "proof_screenshot": diag_shot,
                         "dry_run": dry_run,
                     }
             else:
@@ -1160,18 +1164,28 @@ class NaukriAutoApplyEngine:
                     "dry_run": dry_run,
                 }
 
-            # 1. Check for Radio Buttons or Clickable Chips inside scope
+            # 1. Check for Radio Buttons or Clickable Chips inside scope (prefer actual input/label controls)
             chips = await scope.query_selector_all(
-                ".ssrc__radio-btn-container, label.ssrc__label, .singleselect-radiobutton-container label, "
-                ".chips-wrap span, .chip, label.radio-label, .options-wrap button, .radio-btn-container label, .quick-reply-btn"
+                "input[type='radio'], label.ssrc__label, .singleselect-radiobutton-container label, "
+                ".radio-btn-container label, label.radio-label, .options-wrap button, .quick-reply-btn, "
+                ".ssrc__radio-btn-container, .chips-wrap span, .chip"
             )
             visible_chips = []
             chip_texts = []
             for c in chips:
                 if await c.is_visible():
+                    if await self._is_control_disabled(c):
+                        continue
                     txt = (await c.inner_text()).strip()
+                    if not txt:
+                        try:
+                            txt = (await c.evaluate(
+                                "el => { const id = el.id; const lbl = id ? document.querySelector(`label[for=\"${id}\"]`) : el.closest('label'); const v = (el.value && el.value !== 'on') ? el.value : ''; return (lbl && lbl.innerText) || v || ''; }"
+                            ) or "").strip()
+                        except Exception:
+                            txt = ""
                     if txt and txt not in chip_texts and txt.lower() != "skip this question":
-                        visible_chips.append(c)
+                        visible_chips.append((c, txt))
                         chip_texts.append(txt)
 
             # 1b. Check for Checkbox options + labels inside scope
@@ -1180,7 +1194,7 @@ class NaukriAutoApplyEngine:
             checkbox_choices = []
             for cb in checkbox_els:
                 try:
-                    if not await cb.is_visible():
+                    if not await cb.is_visible() or await self._is_control_disabled(cb):
                         continue
                     lbl = ""
                     eval_cb = getattr(cb, "evaluate", None)
@@ -1254,19 +1268,73 @@ class NaukriAutoApplyEngine:
                 best_answer = details.get("answer") or self.profile_repo.get_answer(q_text, choices=chip_texts, is_dubai=is_dubai)
                 logger.info(f"Available options: {chip_texts} -> Selected: '{best_answer}'")
 
-                # Robust click with fuzzy/substring match
+                # Robust click with fuzzy/substring match (never match empty string)
                 target_chip = None
-                for chip in visible_chips:
-                    txt = (await chip.inner_text()).strip()
-                    if txt.lower() == best_answer.lower():
+                ans_low = best_answer.strip().lower()
+                for chip, txt in visible_chips:
+                    txt_low = txt.strip().lower()
+                    if not txt_low or not ans_low:
+                        continue
+                    if txt_low == ans_low:
                         target_chip = chip
                         break
-                    if best_answer.lower() in txt.lower() or txt.lower() in best_answer.lower():
+                    if ans_low in txt_low or txt_low in ans_low:
                         target_chip = chip
 
                 if target_chip:
-                    await target_chip.click(force=True)
+                    await target_chip.click()
+                    # Verify underlying radio input became checked when present in real DOM
+                    radio_ok = True
+                    try:
+                        radio_ok = bool(await target_chip.evaluate(
+                            """el => {
+                                const inp = el.matches("input[type='radio']") ? el : (el.querySelector("input[type='radio']") || (el.getAttribute('for') ? document.getElementById(el.getAttribute('for')) : null));
+                                if (!inp) return true;
+                                if (!inp.checked) {
+                                    inp.click();
+                                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                }
+                                return !!inp.checked;
+                            }"""
+                        ))
+                    except Exception:
+                        radio_ok = True
+                    if not radio_ok:
+                        logger.warning(f"Radio selection '{best_answer}' did not become checked for '{q_text}'.")
+                        diag_shot = await self._capture_path2_diagnostic(
+                            page, scope, reason="radio_selection_unconfirmed", timestamp=timestamp, step=step, q_text=q_text
+                        )
+                        return {
+                            "path": "path_2_in_app_questionnaire",
+                            "status": "uncertain" if submitted_in_drawer else "failed",
+                            "uncertain": bool(submitted_in_drawer),
+                            "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                            "clicked_apply": submitted_in_drawer,
+                            "error_type": "path2_selection_failed",
+                            "message": f"Selected option '{best_answer}' did not register as checked.",
+                            "questions_answered": answered_questions,
+                            "proof_screenshot": diag_shot,
+                            "dry_run": dry_run,
+                        }
                     step_answered = {"question": q_text, "answer": best_answer, "type": "choice"}
+                else:
+                    logger.warning(f"No enabled matching option for '{best_answer}' in {chip_texts} on '{q_text}'.")
+                    diag_shot = await self._capture_path2_diagnostic(
+                        page, scope, reason="no_matching_enabled_option", timestamp=timestamp, step=step, q_text=q_text
+                    )
+                    return {
+                        "path": "path_2_in_app_questionnaire",
+                        "status": "uncertain" if submitted_in_drawer else "failed",
+                        "uncertain": bool(submitted_in_drawer),
+                        "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                        "clicked_apply": submitted_in_drawer,
+                        "error_type": "path2_selection_failed",
+                        "message": f"No enabled option matched '{best_answer}' for '{q_text}'.",
+                        "questions_answered": answered_questions,
+                        "proof_screenshot": diag_shot,
+                        "dry_run": dry_run,
+                    }
                 await asyncio.sleep(1)
 
             # 2. Check for Textarea, Text/Number Input, or Contenteditable inside scope
@@ -1318,12 +1386,11 @@ class NaukriAutoApplyEngine:
                             await cb.check()
                             logger.info("Checked required questionnaire confirmation box.")
 
-            # Click actionable Next / Submit / Send / Save control (never broad div:has-text('Save'))
+            # Click actionable Next / Submit / Send / Save control (never broad div:has-text('Save') or disabled/generic wrappers)
             next_btn = None
             save_selectors = (
-                "div.sendMsg",
                 ".sendMsgbtn_container button",
-                ".sendMsgbtn_container",
+                "div.sendMsg",
                 "button:has-text('Save & Next')",
                 "button:has-text('Save')",
                 "button:has-text('Next')",
@@ -1337,8 +1404,7 @@ class NaukriAutoApplyEngine:
                 try:
                     cand_btn = await scope.query_selector(ssel)
                     if cand_btn and await cand_btn.is_visible():
-                        is_disabled = getattr(cand_btn, "is_disabled", None)
-                        if callable(is_disabled) and await is_disabled():
+                        if await self._is_control_disabled(cand_btn):
                             continue
                         next_btn = cand_btn
                         break
@@ -1349,7 +1415,7 @@ class NaukriAutoApplyEngine:
                 submitted_in_drawer = True
                 if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
                     answered_questions.append(step_answered)
-                await next_btn.click(force=True)
+                await next_btn.click()
                 await asyncio.sleep(1.5)
             elif text_input and not visible_chips:
                 submitted_in_drawer = True
@@ -1359,6 +1425,9 @@ class NaukriAutoApplyEngine:
                 await asyncio.sleep(1)
             else:
                 logger.warning(f"No enabled Save/Submit control found in questionnaire drawer on step {step + 1}; stopping.")
+                diag_shot = await self._capture_path2_diagnostic(
+                    page, scope, reason="no_enabled_save_control", timestamp=timestamp, step=step, q_text=q_text
+                )
                 return {
                     "path": "path_2_in_app_questionnaire",
                     "status": "uncertain" if submitted_in_drawer else "failed",
@@ -1367,6 +1436,7 @@ class NaukriAutoApplyEngine:
                     "clicked_apply": submitted_in_drawer,
                     "message": "No enabled Save/Submit control found in questionnaire drawer.",
                     "questions_answered": answered_questions,
+                    "proof_screenshot": diag_shot,
                     "dry_run": dry_run,
                 }
 
@@ -1396,6 +1466,64 @@ class NaukriAutoApplyEngine:
             "proof_screenshot": None,
             "dry_run": dry_run,
         }
+
+    async def _is_control_disabled(self, el) -> bool:
+        """Return True when a native or custom-div control (or its ancestor) is disabled."""
+        try:
+            is_dis = getattr(el, "is_disabled", None)
+            if callable(is_dis) and await is_dis():
+                return True
+        except Exception:
+            pass
+        try:
+            eval_fn = getattr(el, "evaluate", None)
+            if callable(eval_fn):
+                res = await eval_fn(
+                    """e => !!(
+                        e.disabled ||
+                        e.getAttribute('aria-disabled') === 'true' ||
+                        /(?:^|\\s|[_-])disabled(?:$|\\s|[_-])/i.test(String(e.className || '')) ||
+                        e.closest('[disabled], [aria-disabled="true"], .disabled')
+                    )"""
+                )
+                return res is True
+        except Exception:
+            pass
+        return False
+
+    async def _capture_path2_diagnostic(
+        self, page: Page, scope, *, reason: str, timestamp: str, step: int, q_text: str
+    ) -> Optional[str]:
+        """Capture private screenshot and sanitized scoped drawer metadata on Path 2 stall/failure."""
+        shot_path: Optional[str] = None
+        try:
+            settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+            shot = settings.SCREENSHOTS_DIR / f"naukri_path2_diag_{timestamp}_s{step + 1}.png"
+            await page.screenshot(path=str(shot))
+            shot_path = str(shot)
+        except Exception:
+            shot_path = None
+        try:
+            eval_fn = getattr(scope, "evaluate", None)
+            summary = []
+            if callable(eval_fn):
+                summary = await eval_fn(
+                    """sc => Array.from(sc.querySelectorAll('button, input, label, div.sendMsg, [role="button"]'))
+                        .slice(0, 12)
+                        .map(e => ({
+                            tag: e.tagName.toLowerCase(),
+                            type: e.getAttribute('type') || '',
+                            cls: String(e.className || '').slice(0, 48),
+                            ariaDisabled: e.getAttribute('aria-disabled') || '',
+                            disabled: !!e.disabled,
+                            checked: !!e.checked,
+                            text: (e.innerText || '').trim().slice(0, 40)
+                        }))"""
+                )
+            logger.info(f"[NAUKRI-DIAG] Path2 {reason} step={step + 1} prompt={q_text[:80]!r} controls={summary}")
+        except Exception:
+            pass
+        return shot_path
 
     async def _get_current_question_text(self, scope) -> str:
         """Extract the text of the latest question asked by the Naukri chatbot/modal."""
