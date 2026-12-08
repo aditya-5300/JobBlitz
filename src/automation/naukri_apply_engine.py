@@ -87,8 +87,10 @@ class NaukriAutoApplyEngine:
         location: str = "",
         dry_run: Optional[bool] = None,
         excluded_companies: Optional[List[str]] = None,
+        job_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute full auto-apply pipeline for a specific Naukri job listing."""
+        passed_job_info = dict(job_info or {})
         is_dry_run = self.dry_run if dry_run is None else dry_run
         is_dubai = "dubai" in location.lower() or "uae" in location.lower()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -99,6 +101,7 @@ class NaukriAutoApplyEngine:
 
         logger.info(f"Targeting Naukri Job URL: {job_url} (Location: {location}, DryRun: {is_dry_run})")
 
+        from urllib.parse import urlparse as _urlparse
         from src.automation.naukri_scraper import NaukriJobScraper
         from src.automation.submission_state import (
             ATTEMPT_CONFIRMED,
@@ -108,6 +111,38 @@ class NaukriAutoApplyEngine:
             advance_attempt_state,
             classify_attempt_state,
         )
+        from src.core.locks import is_shutting_down
+
+        if is_shutting_down():
+            return {
+                "job_url": job_url,
+                "location": location,
+                "dry_run": is_dry_run,
+                "timestamp": timestamp,
+                "path": "shutdown",
+                "status": "failed",
+                "error_type": "shutdown",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": False,
+                "message": "Server shutting down before Naukri apply attempt.",
+            }
+
+        parsed_entry = _urlparse((job_url or "").strip())
+        entry_host = (parsed_entry.hostname or "").lower()
+        if parsed_entry.scheme.lower() != "https" or entry_host not in ("www.naukri.com", "naukri.com"):
+            logger.warning(f"[NAUKRI-URL] Rejecting misrouted external URL from Naukri engine: {job_url}")
+            return {
+                "job_url": job_url,
+                "location": location,
+                "dry_run": is_dry_run,
+                "timestamp": timestamp,
+                "path": "external_unverified",
+                "status": "failed",
+                "error_type": "invalid_naukri_url",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": False,
+                "message": f"Misrouted external URL ({entry_host or 'unknown'}) rejected from Naukri engine; preserve for manual review.",
+            }
 
         pre_health = NaukriJobScraper.check_session_health()
         if not pre_health.get("healthy"):
@@ -248,15 +283,15 @@ class NaukriAutoApplyEngine:
 
             # Extract job card details for metadata tracking
             title_el = await page.query_selector("h1.jd-header-title, .title, [class*='jd-header-title']")
-            job_title = (await title_el.inner_text()).strip() if title_el else "GenAI Developer"
+            job_title = (await title_el.inner_text()).strip() if title_el else (passed_job_info.get("title") or "GenAI Developer")
             nums = re.findall(r"\d{10,}", job_url)
-            job_id = nums[-1] if nums else str(abs(hash(job_url)))
+            job_id = str(passed_job_info.get("job_id") or (nums[-1] if nums else abs(hash(job_url))))
             job_info = {
                 "job_id": job_id,
                 "title": job_title,
-                "company": comp_name or "Target Company",
+                "company": comp_name or passed_job_info.get("company") or "Target Company",
                 "url": job_url,
-                "location": location,
+                "location": location or passed_job_info.get("location", ""),
             }
 
             # 2. Check if this is an external redirect directly or via button
@@ -279,6 +314,15 @@ class NaukriAutoApplyEngine:
             apply_btn = await self._locate_apply_button(page)
             if not apply_btn:
                 raise RuntimeError("Could not identify an active Apply button on the job listing.")
+
+            if is_shutting_down():
+                result["path"] = "shutdown"
+                result["status"] = "failed"
+                result["error_type"] = "shutdown"
+                result["attempt_state"] = ATTEMPT_PRE_SUBMISSION
+                result["clicked_apply"] = False
+                result["message"] = "Server shutting down before Apply click."
+                return result
 
             logger.info("Located Apply button. Initiating application...")
 
@@ -688,12 +732,21 @@ class NaukriAutoApplyEngine:
             try:
                 el = await page.query_selector(sel)
                 if el and await el.is_visible():
-                    txt = (await el.inner_text()).strip().lower()
-                    if len(txt) > 160 or any(neg in txt for neg in negative_phrases):
+                    raw_txt = (await el.inner_text()).strip().lower()
+                    # Extract the scoped confirmation heading before promotional Pro-upsell footer text.
+                    heading_txt = raw_txt.splitlines()[0].strip() if raw_txt else ""
+                    for promo_marker in ("power up your applies", "what you will get", "become a pro"):
+                        if promo_marker in heading_txt:
+                            heading_txt = heading_txt.split(promo_marker, 1)[0].strip()
+                    if not heading_txt or len(heading_txt) > 160:
                         continue
-                    if any(phrase in txt for phrase in confirm_phrases):
-                        if "applied to " in txt:
-                            after = txt.split("applied to ", 1)[1].strip(" .!:\n\t")
+                    if any(neg in heading_txt for neg in negative_phrases):
+                        continue
+                    if len(raw_txt) <= 160 and any(neg in raw_txt for neg in negative_phrases):
+                        continue
+                    if any(phrase in heading_txt for phrase in confirm_phrases):
+                        if "applied to " in heading_txt:
+                            after = heading_txt.split("applied to ", 1)[1].strip(" .!:\n\t\"'")
                             is_generic = _norm_text(after) in (
                                 "this job",
                                 "the job",
@@ -759,18 +812,23 @@ class NaukriAutoApplyEngine:
         if not container:
             return False
 
-        # Must contain actual questions or interactive input elements
+        # Must contain actual questions or interactive input elements inside active drawer
         interactive_selectors = [
             ".chips-wrap",
             ".chip",
             "button.quick-reply-btn",
             ".radio-btn-container",
             "input[type='radio']",
+            "input[type='text']",
+            "input[type='number']",
+            "input[class*='input']",
             "textarea",
             ".bot-question-text",
             ".chat-question",
             ".quesText",
             ".botMessage",
+            ".botMsg",
+            "div[class*='botMsg']",
             ".question-title",
         ]
         for isel in interactive_selectors:
@@ -798,9 +856,13 @@ class NaukriAutoApplyEngine:
             ATTEMPT_SUBMITTED_UNCONFIRMED,
         )
 
+        from src.core.locks import is_shutting_down
+
         logger.info("Executing Path 2: Answering in-app screening questions...")
         answered_questions = []
         submitted_in_drawer = False
+        last_prompt = None
+        unchanged_prompt_count = 0
 
         # Find active modal or drawer container
         modal_container = None
@@ -816,6 +878,19 @@ class NaukriAutoApplyEngine:
 
         max_steps = 15
         for step in range(max_steps):
+            if is_shutting_down():
+                logger.warning("Server shutting down during Path 2 questionnaire; stopping safely.")
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "Server shutting down during screening questionnaire.",
+                    "questions_answered": answered_questions,
+                    "dry_run": dry_run,
+                }
+
             await asyncio.sleep(1.5)
 
             # Check if finished
@@ -829,6 +904,24 @@ class NaukriAutoApplyEngine:
 
             # Find active question prompt text inside modal scope
             q_text = await self._get_current_question_text(scope)
+            if q_text == last_prompt:
+                unchanged_prompt_count += 1
+                if unchanged_prompt_count >= 2:
+                    logger.warning(f"Questionnaire stalled on unchanged prompt '{q_text}' ({unchanged_prompt_count} retries); aborting loop safely.")
+                    return {
+                        "path": "path_2_in_app_questionnaire",
+                        "status": "uncertain" if submitted_in_drawer else "failed",
+                        "uncertain": bool(submitted_in_drawer),
+                        "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                        "clicked_apply": submitted_in_drawer,
+                        "message": f"Questionnaire stalled on repeated prompt '{q_text}' without advancing.",
+                        "questions_answered": answered_questions,
+                        "dry_run": dry_run,
+                    }
+            else:
+                last_prompt = q_text
+                unchanged_prompt_count = 0
+
             logger.info(f"Questionnaire Step {step + 1} Prompt: '{q_text}'")
 
             from src.automation.pending_questions_manager import is_non_answerable_question
@@ -897,6 +990,7 @@ class NaukriAutoApplyEngine:
                     "dry_run": dry_run,
                 }
 
+            step_answered = None
             if visible_chips:
                 best_answer = details.get("answer") or self.profile_repo.get_answer(q_text, choices=chip_texts, is_dubai=is_dubai)
                 logger.info(f"Available options: {chip_texts} -> Selected: '{best_answer}'")
@@ -913,7 +1007,7 @@ class NaukriAutoApplyEngine:
 
                 if target_chip:
                     await target_chip.click(force=True)
-                    answered_questions.append({"question": q_text, "answer": best_answer, "type": "choice"})
+                    step_answered = {"question": q_text, "answer": best_answer, "type": "choice"}
                 await asyncio.sleep(1)
 
             # 2. Check for Textarea or Text Input inside scope
@@ -924,7 +1018,12 @@ class NaukriAutoApplyEngine:
                 answer = details.get("answer") or self.profile_repo.get_answer(q_text, is_dubai=is_dubai)
                 logger.info(f"Formulating text answer for '{q_text}': '{answer}'")
                 await text_input.fill(answer)
-                answered_questions.append({"question": q_text, "answer": answer, "type": "text"})
+                try:
+                    await text_input.dispatch_event("input")
+                    await text_input.dispatch_event("change")
+                except Exception:
+                    pass
+                step_answered = {"question": q_text, "answer": answer, "type": "text"}
                 await asyncio.sleep(0.5)
 
             # 3. Check for Checkboxes inside scope
@@ -934,20 +1033,57 @@ class NaukriAutoApplyEngine:
                     await cb.check()
                     logger.info("Checked required questionnaire confirmation box.")
 
-            # Click Next / Submit / Send / Save
-            next_btn = await scope.query_selector(
-                "div.sendMsg, .sendMsgbtn_container, div:has-text('Save'), button:has-text('Save'), "
-                "button:has-text('Save & Next'), button:has-text('Next'), button:has-text('Submit'), "
-                "button:has-text('Send'), span.send-btn, button[type='submit'], .quick-reply-btn"
+            # Click actionable Next / Submit / Send / Save control (never broad div:has-text('Save'))
+            next_btn = None
+            save_selectors = (
+                "div.sendMsg",
+                ".sendMsgbtn_container button",
+                ".sendMsgbtn_container",
+                "button:has-text('Save & Next')",
+                "button:has-text('Save')",
+                "button:has-text('Next')",
+                "button:has-text('Submit')",
+                "button:has-text('Send')",
+                "span.send-btn",
+                "button[type='submit']",
+                ".quick-reply-btn",
             )
-            if next_btn and await next_btn.is_visible():
+            for ssel in save_selectors:
+                try:
+                    cand_btn = await scope.query_selector(ssel)
+                    if cand_btn and await cand_btn.is_visible():
+                        is_disabled = getattr(cand_btn, "is_disabled", None)
+                        if callable(is_disabled) and await is_disabled():
+                            continue
+                        next_btn = cand_btn
+                        break
+                except Exception:
+                    continue
+
+            if next_btn:
                 submitted_in_drawer = True
+                if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
+                    answered_questions.append(step_answered)
                 await next_btn.click(force=True)
                 await asyncio.sleep(1.5)
-            else:
+            elif text_input and not visible_chips:
                 submitted_in_drawer = True
+                if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
+                    answered_questions.append(step_answered)
                 await page.keyboard.press("Enter")
                 await asyncio.sleep(1)
+            else:
+                logger.warning(f"No enabled Save/Submit control found in questionnaire drawer on step {step + 1}; stopping.")
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "No enabled Save/Submit control found in questionnaire drawer.",
+                    "questions_answered": answered_questions,
+                    "dry_run": dry_run,
+                }
 
         if not dry_run and not await self._check_easy_apply_success(page, job_info=job_info):
             return {

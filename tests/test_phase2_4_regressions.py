@@ -1561,6 +1561,312 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertFalse(load_portal_quota_state(self.uid, "naukri")["verify_in_progress"])
         self.assertEqual(load_applications(self.uid)["100000000430"]["status"], "uncertain")
 
+    def test_31_phase244_4_retry_failed_status_mapping_and_job_info(self):
+        from src.api.main import _execute_retry_failed_jobs
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_PRE_SUBMISSION, ATTEMPT_SUBMITTED_UNCONFIRMED
+
+        # Seed prior failed/error records including 271126501129 (path_3_external_ats, retry_count=2)
+        seeds = {
+            "271126501129": {
+                "job_id": "271126501129", "title": "Programmers", "company": "Solutions India Systems",
+                "url": "https://www.naukri.com/job-listings-programmers-271126501129",
+                "status": "failed", "path": "path_3_external_ats", "retry_count": 2, "dry_run": False,
+            },
+            "271126501130": {
+                "job_id": "271126501130", "title": "DotNet Dev", "company": "Beta",
+                "url": "https://www.naukri.com/job-listings-dotnet-271126501130",
+                "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+            },
+            "271126501131": {
+                "job_id": "271126501131", "title": "C# Dev", "company": "Gamma",
+                "url": "https://www.naukri.com/job-listings-csharp-271126501131",
+                "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+            },
+            "271126501132": {
+                "job_id": "271126501132", "title": "API Dev", "company": "Delta",
+                "url": "https://www.naukri.com/job-listings-api-271126501132",
+                "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+            },
+            "271126501133": {
+                "job_id": "271126501133", "title": "Backend Dev", "company": "Epsilon",
+                "url": "https://www.naukri.com/job-listings-backend-271126501133",
+                "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+            },
+            "271126501134": {
+                "job_id": "271126501134", "title": "Unknown Unconf Dev", "company": "Zeta",
+                "url": "https://www.naukri.com/job-listings-zeta-271126501134",
+                "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+            },
+        }
+        for jid, entry in seeds.items():
+            upsert_application(self.uid, jid, entry, portal="naukri")
+
+        seen_job_infos = {}
+
+        async def _mock_apply(job_url, location="", dry_run=False, job_info=None, **kw):
+            jid = job_url.rsplit("-", 1)[-1]
+            seen_job_infos[jid] = job_info
+            if jid == "271126501129":
+                return {"status": "expired", "path": "listing_expired", "attempt_state": ATTEMPT_PRE_SUBMISSION, "message": "Job listing is expired or closed on Naukri."}
+            if jid == "271126501130":
+                return {"status": "mystery_unhandled", "path": "unknown", "attempt_state": ATTEMPT_PRE_SUBMISSION, "message": "Unexpected state"}
+            if jid == "271126501131":
+                return {"status": "applied", "path": "path_1_easy_apply", "attempt_state": ATTEMPT_PRE_SUBMISSION, "message": "Missing confirmation"}
+            if jid == "271126501132":
+                return {"status": "applied", "path": "already_applied", "attempt_state": ATTEMPT_PRE_SUBMISSION, "message": "Already applied"}
+            if jid == "271126501134":
+                return {"status": "unrecognized_state", "path": "unknown", "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED, "message": "Ambiguous unknown"}
+            return {"status": "applied", "path": "path_1_easy_apply", "attempt_state": ATTEMPT_CONFIRMED, "message": "Confirmed"}
+
+        with (
+            patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", side_effect=_mock_apply),
+            patch("src.api.main.asyncio.sleep", return_value=None),
+        ):
+            asyncio.run(_execute_retry_failed_jobs(dry_run=False))
+
+        apps = load_applications(self.uid)
+        self.assertEqual(apps["271126501129"]["status"], "expired")
+        self.assertEqual(apps["271126501129"]["path"], "listing_expired")
+        self.assertEqual(apps["271126501130"]["status"], "failed")
+        self.assertEqual(apps["271126501131"]["status"], "uncertain")
+        self.assertEqual(apps["271126501132"]["status"], "applied")
+        self.assertEqual(apps["271126501132"]["path"], "already_applied")
+        self.assertEqual(apps["271126501133"]["status"], "applied")
+        self.assertEqual(apps["271126501133"]["path"], "path_1_easy_apply")
+        self.assertEqual(apps["271126501134"]["status"], "uncertain")
+        self.assertTrue(apps["271126501134"]["uncertain"])
+        for jid in seeds:
+            self.assertIsNotNone(seen_job_infos.get(jid))
+            self.assertEqual(seen_job_infos[jid]["job_id"], jid)
+
+    def test_32_phase244_4_retry_failed_shutdown_guards_and_uncertain_safety(self):
+        from src.api.main import _execute_retry_failed_jobs
+        from src.automation.submission_state import ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.core.locks import mark_shutting_down, reset_shutdown_flag
+
+        upsert_application(self.uid, "100000000501", {
+            "job_id": "100000000501", "title": "J1", "company": "C1",
+            "url": "https://www.naukri.com/job-listings-j1-100000000501",
+            "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+        }, portal="naukri")
+        upsert_application(self.uid, "100000000502", {
+            "job_id": "100000000502", "title": "J2", "company": "C2",
+            "url": "https://www.naukri.com/job-listings-j2-100000000502",
+            "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+        }, portal="naukri")
+
+        called_urls = []
+
+        async def _mock_apply(job_url, **kw):
+            called_urls.append(job_url)
+            mark_shutting_down()
+            return {"status": "uncertain", "uncertain": True, "path": "error", "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED, "message": "Browser closed mid-click"}
+
+        try:
+            with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", side_effect=_mock_apply):
+                asyncio.run(_execute_retry_failed_jobs(dry_run=False))
+        finally:
+            reset_shutdown_flag()
+
+        self.assertEqual(len(called_urls), 1)
+        apps = load_applications(self.uid)
+        self.assertEqual(apps["100000000501"]["status"], "uncertain")
+        self.assertEqual(apps["100000000502"]["status"], "failed")
+
+    def test_33_phase244_4_path2_text_input_drawer_detection_and_search_exclusion(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        class _El:
+            def __init__(self, visible=True):
+                self._v = visible
+            async def is_visible(self): return self._v
+
+        class _Drawer:
+            def __init__(self, has_text_input=True):
+                self._ti = has_text_input
+            async def is_visible(self): return True
+            async def query_selector(self, sel):
+                if self._ti and sel in ("input[type='text']", ".botMsg", "div[class*='botMsg']"):
+                    return _El(True)
+                return None
+
+        class _Page:
+            def __init__(self, has_drawer):
+                self._has_drawer = has_drawer
+            async def query_selector(self, sel):
+                if self._has_drawer and sel == ".chatbot_Drawer":
+                    return _Drawer(True)
+                return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        self.assertTrue(asyncio.run(eng._detect_in_app_questionnaire(_Page(has_drawer=True))))
+        # Search/login inputs outside an active drawer must never trigger Path 2
+        self.assertFalse(asyncio.run(eng._detect_in_app_questionnaire(_Page(has_drawer=False))))
+
+    def test_34_phase244_4_path2_save_control_and_step_advancement_stop(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_PRE_SUBMISSION
+
+        wrapper_clicks = []
+        button_clicks = []
+
+        class _Chip:
+            def __init__(self, txt):
+                self._t = txt
+            async def is_visible(self): return True
+            async def inner_text(self): return self._t
+            async def click(self, force=False): return None
+
+        class _Btn:
+            def __init__(self, log_list, disabled=False):
+                self._log = log_list
+                self._disabled = disabled
+            async def is_visible(self): return True
+            async def is_disabled(self): return self._disabled
+            async def click(self, force=False): self._log.append("clicked")
+
+        class _StallScope:
+            def __init__(self, btn_disabled=False):
+                self._btn_disabled = btn_disabled
+            async def is_visible(self): return True
+            async def query_selector_all(self, sel):
+                if "radio" in sel or "chips" in sel:
+                    return [_Chip("Yes"), _Chip("No")]
+                return []
+            async def query_selector(self, sel):
+                if sel == "div:has-text('Save')":
+                    return _Btn(wrapper_clicks)
+                if sel == "button:has-text('Save')":
+                    return _Btn(button_clicks, disabled=self._btn_disabled)
+                return None
+
+        class _StallPage:
+            url = "https://www.naukri.com/job-listings-test-100000000601"
+            def __init__(self, btn_disabled=False):
+                self._scope = _StallScope(btn_disabled=btn_disabled)
+            async def query_selector(self, sel):
+                if sel == ".chatbot_Drawer":
+                    return self._scope
+                return None
+            async def query_selector_all(self, sel): return []
+            async def screenshot(self, path=None): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        prompt = "Are you currently residing in Bengaluru or willing to relocate to Bengaluru?"
+        with (
+            patch.object(eng, "_check_easy_apply_success", return_value=False),
+            patch.object(eng, "_get_current_question_text", return_value=prompt),
+            patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            res = asyncio.run(eng._execute_path_2_questionnaire(_StallPage(btn_disabled=False), is_dubai=False, dry_run=False, timestamp="t34"))
+            res_dis = asyncio.run(eng._execute_path_2_questionnaire(_StallPage(btn_disabled=True), is_dubai=False, dry_run=False, timestamp="t34b"))
+
+        self.assertEqual(wrapper_clicks, [])
+        self.assertGreaterEqual(len(button_clicks), 1)
+        self.assertLessEqual(len(button_clicks), 2)
+        self.assertEqual(len(res["questions_answered"]), 1)
+        self.assertEqual(res_dis["status"], "failed")
+        self.assertEqual(res_dis["attempt_state"], ATTEMPT_PRE_SUBMISSION)
+
+    def test_35_phase244_4_pro_upsell_confirmation_banner_and_guards(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        class _El:
+            def __init__(self, txt): self._t = txt
+            async def is_visible(self): return True
+            async def inner_text(self): return self._t
+
+        class _Pg:
+            def __init__(self, url, txt):
+                self.url = url
+                self._txt = txt
+            async def query_selector(self, sel):
+                return _El(self._txt) if sel == ".apply-message" else None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        job_info = {"job_id": "081226036237", "title": "Dot Net Developer (Location: Mumbai)", "company": "Worldline"}
+        url = "https://www.naukri.com/job-listings-dot-net-developer-location-mumbai-worldline-081226036237"
+        pro_card_txt = (
+            'Applied to "Dot Net Developer (Location: Mumbai)"\n'
+            "Power up your applies with Pro | What you will get | Hidden job invitations | "
+            "AI-enhanced profile, +6 more | Become a Pro 25% Off"
+        )
+        self.assertGreater(len(pro_card_txt), 160)
+        self.assertTrue(asyncio.run(eng._check_easy_apply_success(_Pg(url, pro_card_txt), job_info=job_info)))
+        self.assertFalse(asyncio.run(eng._check_easy_apply_success(_Pg(url, pro_card_txt.replace("Dot Net Developer (Location: Mumbai)", "Java Architect")), job_info=job_info)))
+        self.assertFalse(asyncio.run(eng._check_easy_apply_success(_Pg(url, 'Not applied to "Dot Net Developer (Location: Mumbai)"\nPower up your applies with Pro'), job_info=job_info)))
+
+    def test_36_phase244_4_experience_filter_years_of_experience_and_zero(self):
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        prof_2y = {"personal": {"years_of_experience": 2}, "experience": {}, "preferences": {"target_locations": ["Pune"]}}
+        prof_0y = {"personal": {"years_of_experience": 0}, "experience": {}, "preferences": {"target_locations": ["Pune"]}}
+
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Pune", "5-10 Yrs", prof_2y)[0])
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Pune", "9-14 Yrs", prof_2y)[0])
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Pune", "1-3 Yrs", prof_2y)[0])
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Pune", "3-5 Yrs", prof_0y)[0])
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Pune", "0-2 Yrs", prof_0y)[0])
+
+    def test_37_phase244_4_batch_apply_target_location_and_backlog_preservation(self):
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        # Queue a Mumbai job before running Batch Apply with target_location="Pune"
+        enqueue_job(self.uid, "8888888881", dry_run=False, payload={
+            "job_id": "8888888881", "title": ".NET Developer", "company": "MumbaiCorp",
+            "url": "https://www.naukri.com/job-listings-net-mumbai-8888888881",
+            "location": "Mumbai", "experience": "1-3 Yrs", "age_days": 0, "dry_run": False,
+        })
+
+        captured_loc = []
+
+        async def _fake_scrape(self_s, **kw):
+            captured_loc.append(kw.get("target_location"))
+            return []
+
+        scraper = NaukriJobScraper(headless=True)
+        with (
+            patch.object(NaukriJobScraper, "scrape_recent_jobs", autospec=True, side_effect=_fake_scrape),
+            patch("src.automation.naukri_scraper.user_keywords", return_value=[".NET Developer"]),
+            patch("src.core.profile_repository.ProfileRepository.load", return_value={
+                "personal": {"years_of_experience": 2},
+                "preferences": {"target_locations": ["Pune", "Mumbai", "Bangalore"], "keywords": [".NET Developer"]},
+                "excluded_companies": [],
+            }),
+        ):
+            asyncio.run(scraper.run_autonomous_apply_cycle(
+                max_jobs_to_apply=5, max_age_days=30, dry_run=False, target_location="Pune", source_workflow="batch_apply"
+            ))
+
+        self.assertEqual(captured_loc, ["Pune"])
+        # Mumbai job must remain queued for Autopilot, never expired or deferred by Pune Batch Apply
+        self.assertEqual(get_queue_summary(self.uid)["queued"], 1)
+
+    def test_38_phase244_4_reject_misrouted_external_urls(self):
+        from src.api.main import _execute_retry_failed_jobs
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_PRE_SUBMISSION
+
+        ext_url = "https://jobs.blobstation.com/?current_job_designation=Software-Developer-(.NET-Core)"
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        with patch("src.automation.naukri_apply_engine.BrowserFactory") as mock_bf:
+            res = asyncio.run(eng.apply_to_job(ext_url, location="Pune", dry_run=False))
+        mock_bf.assert_not_called()
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["path"], "external_unverified")
+        self.assertEqual(res["attempt_state"], ATTEMPT_PRE_SUBMISSION)
+
+        upsert_application(self.uid, "3200170576761904989", {
+            "job_id": "3200170576761904989", "title": "GenAI Dev", "company": "Blob",
+            "url": ext_url, "status": "failed", "path": "unknown", "retry_count": 0, "dry_run": False,
+        }, portal="naukri")
+        with patch("src.automation.naukri_apply_engine.BrowserFactory") as mock_bf2:
+            retry_res = asyncio.run(_execute_retry_failed_jobs(dry_run=False))
+        mock_bf2.assert_not_called()
+        self.assertEqual(retry_res["jobs_retried"][0]["path"], "external_unverified")
+        self.assertEqual(retry_res["jobs_retried"][0]["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -982,6 +982,35 @@ class RetryFailedRequest(BaseModel):
 
 
 async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
+    from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
+
+    if is_shutting_down():
+        return {
+            "status": "shutdown",
+            "message": "Server shutting down; retry_failed aborted before claiming jobs.",
+            "retried_count": 0,
+            "jobs_retried": [],
+        }
+
+    register_active_worker()
+    try:
+        return await _execute_retry_failed_jobs_impl(dry_run)
+    finally:
+        unregister_active_worker()
+
+
+async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
+    from urllib.parse import urlparse
+    from src.automation.submission_state import (
+        ATTEMPT_CONFIRMED,
+        ATTEMPT_PRE_SUBMISSION,
+        ATTEMPT_SUBMITTED_UNCONFIRMED,
+        ATTEMPT_UNKNOWN,
+        classify_attempt_state,
+        should_requeue_on_shutdown,
+    )
+    from src.core.locks import is_shutting_down
+
     scraper = NaukriJobScraper()
     ledger = scraper.load_applied_ledger()
 
@@ -1031,6 +1060,13 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
     worker_id = f"retry_failed:{_uuid.uuid4().hex[:8]}"
 
     for job in failed_jobs:
+        if is_shutting_down():
+            logger.warning("[RETRY-FAILED] Shutdown detected before claiming next job; stopping cleanly.")
+            break
+        if not dry_run and load_portal_quota_state(uid, "naukri").get("blocked"):
+            logger.warning("[RETRY-FAILED] Naukri quota blocked mid-run; stopping cleanly.")
+            break
+
         job_id = job.get("job_id")
         job_url = job.get("url") or job.get("job_url")
         if not job_id or not job_url:
@@ -1047,21 +1083,34 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
             dry_run=dry_run,
         )
         if claim is None:
-            logger.info(f"[RETRY-FAILED] Skipping {job_id}: currently leased by another workflow.")
+            logger.info(f"[RETRY-FAILED] Skipping {job_id}: currently leased or protected by ledger.")
             continue
 
-        prev_count = job.get("retry_count", 0)
-        new_count = prev_count + 1
-        source = job.get("source", "").lower()
+        if is_shutting_down():
+            complete_job_lease(
+                uid,
+                claim["queue_id"],
+                worker_id,
+                "queued",
+                error_message="Deferred cleanly before retry execution (shutdown).",
+                requeue_on_shutdown=True,
+            )
+            break
 
-        # Identify target portal
-        if source == "cutshort" or job_id.startswith("cs_") or "cutshort.io" in job_url.lower():
+        prev_count = int(job.get("retry_count", 0) or 0)
+        new_count = prev_count + 1
+        source = (job.get("source") or "").lower()
+
+        # Identify target portal strictly
+        url_lower = job_url.lower()
+        host = (urlparse(job_url).hostname or "").lower()
+        if source == "cutshort" or job_id.startswith("cs_") or "cutshort.io" in url_lower:
             portal = "cutshort"
-        elif source == "indeed" or job_id.startswith("ind_") or "indeed.com" in job_url.lower():
+        elif source == "indeed" or job_id.startswith("ind_") or "indeed.com" in url_lower:
             portal = "indeed"
-        elif source == "wellfound" or job_id.startswith("wf_") or "wellfound.com" in job_url.lower():
+        elif source == "wellfound" or job_id.startswith("wf_") or "wellfound.com" in url_lower:
             portal = "wellfound"
-        elif source == "hirist" or job_id.startswith("hirist_") or "hirist.tech" in job_url.lower() or "hirist.com" in job_url.lower():
+        elif source == "hirist" or job_id.startswith("hirist_") or "hirist.tech" in url_lower or "hirist.com" in url_lower:
             portal = "hirist"
         else:
             portal = "naukri"
@@ -1090,6 +1139,7 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                     job_url=job_url,
                     location=job.get("location", ""),
                     dry_run=dry_run,
+                    job_info=job,
                 )
             else:
                 engine = MultiPortalApplyEngine(platform=portal, headless=True, dry_run=dry_run)
@@ -1109,23 +1159,38 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 heartbeat_interval=60.0,
             )
 
-            res_status = res.get("status", "applied")
+            res_status = str(res.get("status") or "").strip().lower()
+            raw_msg = str(res.get("message") or "")
+            attempt_state = classify_attempt_state(res)
+
             if res.get("quota_blocked") or res_status == "quota_blocked":
                 set_portal_quota_blocked(
                     uid,
                     portal,
                     reason=str(res.get("error_type") or "daily_quota_expired"),
                     workflow="retry_failed",
-                    message=str(res.get("message") or "Naukri daily application quota exhausted."),
+                    message=raw_msg or "Naukri daily application quota exhausted.",
                 )
-                complete_job_lease(
-                    uid,
-                    claim["queue_id"],
-                    worker_id,
-                    "queued",
-                    error_message=str(res.get("message") or "Deferred on Naukri daily quota limit."),
-                    requeue_on_shutdown=True,
-                )
+                if attempt_state == ATTEMPT_PRE_SUBMISSION:
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "queued",
+                        error_message=raw_msg or "Deferred on Naukri daily quota limit.",
+                        requeue_on_shutdown=True,
+                    )
+                else:
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "uncertain",
+                        error_message=raw_msg or "Portal daily quota observed after click; status uncertain.",
+                        dry_run=dry_run,
+                        applied_at=datetime.now().isoformat(),
+                        proof_screenshot=res.get("proof_screenshot"),
+                    )
                 retried_results.append({
                     "job_id": job_id,
                     "title": job.get("title"),
@@ -1135,34 +1200,95 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                     "status": "quota_blocked",
                 })
                 break
-            if res_status in ["failed", "error"]:
-                final_status = "failed"
-                err_msg = res.get("message") or "Application failed"
-            else:
+
+            if should_requeue_on_shutdown(res, is_shutdown=is_shutting_down()):
+                complete_job_lease(
+                    uid,
+                    claim["queue_id"],
+                    worker_id,
+                    "queued",
+                    error_message="Deferred cleanly during server shutdown (pre-submission).",
+                    requeue_on_shutdown=True,
+                )
+                break
+
+            res_path = res.get("path", job.get("path", "unknown"))
+            is_already_applied = (
+                res_path == "already_applied"
+                or res_status == "already_applied"
+            )
+            if (
+                res.get("uncertain")
+                or res_status == "uncertain"
+                or (
+                    res_status not in ("applied", "submitted", "expired", "skipped", "needs_user_answer")
+                    and not is_already_applied
+                    and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+                )
+                or (is_shutting_down() and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
+                or ("cannot schedule new futures after shutdown" in raw_msg.lower() and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
+            ):
+                final_status = "uncertain"
+                q_status = "uncertain"
+                err_msg = raw_msg or "Interrupted or uncertain application state."
+            elif res_status == "expired" or res_path == "listing_expired":
+                final_status = "expired"
+                q_status = "expired"
+                err_msg = raw_msg or "Listing expired or closed on Naukri."
+            elif res_status == "skipped":
+                final_status = "skipped"
+                q_status = "skipped"
+                err_msg = raw_msg or "Skipped"
+            elif res_status == "needs_user_answer":
+                final_status = "needs_user_answer"
+                q_status = "failed"
+                err_msg = raw_msg or "Screening question requires candidate input."
+            elif is_already_applied:
                 final_status = "applied"
+                res_path = "already_applied"
+                q_status = "completed"
                 err_msg = None
+            elif res_status in ("applied", "submitted"):
+                explicit_state = res.get("attempt_state")
+                if dry_run or (explicit_state == ATTEMPT_CONFIRMED or (explicit_state is None and attempt_state == ATTEMPT_CONFIRMED)):
+                    final_status = "applied"
+                    q_status = "completed"
+                    err_msg = None
+                else:
+                    final_status = "uncertain"
+                    q_status = "uncertain"
+                    err_msg = raw_msg or "Live submission lacked confirmed attempt_state."
+            else:
+                final_status = "failed"
+                q_status = "failed"
+                err_msg = raw_msg or "Application failed"
 
             from src.core.json_store import update_json_atomic
             retry_entry = {
                 **job,
                 "applied_at": datetime.now().isoformat(),
-                "path": res.get("path", job.get("path", "path_3_external_ats")),
+                "path": res_path,
                 "status": final_status,
                 "retry_count": new_count,
                 "error_message": err_msg,
                 "dry_run": dry_run,
                 "proof_screenshot": res.get("proof_screenshot") or job.get("proof_screenshot"),
-                "message": res.get("message") or f"Retried via {portal}.",
+                "message": raw_msg or err_msg or f"Retried via {portal}.",
+                "attempt_state": attempt_state,
             }
-            if res.get("uncertain") or res_status == "uncertain":
-                retry_entry["status"] = "uncertain"
+            if final_status == "uncertain":
                 retry_entry["uncertain"] = True
-                q_status = "uncertain"
-                final_status = "uncertain"
-            else:
-                q_status = "completed" if final_status == "applied" else "failed"
 
-            complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
+            complete_job_lease(
+                uid,
+                claim["queue_id"],
+                worker_id,
+                q_status,
+                error_message=err_msg,
+                dry_run=dry_run,
+                applied_at=retry_entry["applied_at"],
+                proof_screenshot=retry_entry.get("proof_screenshot"),
+            )
             upsert_application(uid, job_id, retry_entry, portal=portal, require_existing=True)
 
             def _apply_retry_update(cur: Dict[str, Any]) -> Dict[str, Any]:
@@ -1182,7 +1308,10 @@ async def _execute_retry_failed_jobs(dry_run: bool) -> Dict[str, Any]:
                 "portal": portal,
                 "result": res,
                 "status": final_status,
+                "path": res_path,
             })
+            if is_shutting_down():
+                break
             await asyncio.sleep(2)
         except LeaseLostError as e:
             logger.warning(f"[RETRY-FAILED] {e} (job={job_id})")

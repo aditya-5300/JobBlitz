@@ -194,11 +194,26 @@ class NaukriJobScraper:
         return f"{feed_url.rstrip('/')}-{page_num}"
 
     @staticmethod
-    def _is_job_relevant(loc_text: str, exp_text: str, profile: Dict[str, Any]) -> tuple[bool, str]:
+    def _is_job_relevant(
+        loc_text: str,
+        exp_text: str,
+        profile: Dict[str, Any],
+        target_location: str = "",
+    ) -> tuple[bool, str]:
         """Filter out jobs whose minimum experience or onsite location conflicts with the candidate profile."""
         # 1. Experience check: skip roles requiring >2 years more than candidate's experience
         exp_cfg = profile.get("experience", {}) or {}
-        raw_years = exp_cfg.get("total_years") or profile.get("personal", {}).get("experience_years")
+        personal_cfg = profile.get("personal", {}) or {}
+        raw_years = None
+        for cand_val in (
+            exp_cfg.get("total_years"),
+            personal_cfg.get("years_of_experience"),
+            personal_cfg.get("experience_years"),
+            personal_cfg.get("total_experience"),
+        ):
+            if cand_val is not None and str(cand_val).strip() != "":
+                raw_years = cand_val
+                break
         if raw_years is not None:
             try:
                 cand_years = float(str(raw_years).strip().split()[0])
@@ -210,8 +225,13 @@ class NaukriJobScraper:
             except (ValueError, TypeError):
                 pass
 
-        # 2. Location check: skip strictly non-matching cities when target_locations are configured
-        target_locs = [l.strip().lower() for l in (profile.get("preferences", {}) or {}).get("target_locations", []) if l.strip()]
+        # 2. Location check: explicit workflow target_location overrides profile target_locations
+        explicit_locs = [l.strip().lower() for l in (target_location or "").split(",") if l.strip()]
+        target_locs = explicit_locs or [
+            l.strip().lower()
+            for l in (profile.get("preferences", {}) or {}).get("target_locations", [])
+            if l.strip()
+        ]
         if target_locs and loc_text:
             city_aliases = {
                 "bangalore": ("bangalore", "bengaluru"),
@@ -243,6 +263,7 @@ class NaukriJobScraper:
         start_feed_index: int = 0,
         sort_by_date: bool = True,
         saved_feed_pages: Optional[Dict[str, int]] = None,
+        target_location: str = "",
     ) -> List[Dict[str, Any]]:
         """Discover Naukri job cards across feeds using fair round-robin and adaptive pagination."""
         health = self.check_session_health()
@@ -261,10 +282,32 @@ class NaukriJobScraper:
             }
             return []
 
-        raw_urls = list(search_urls) if search_urls is not None else naukri_urls(
-            sort_by_date=sort_by_date,
-            job_age_days=max_age_days,
-        )
+        explicit_locs = [l.strip() for l in (target_location or "").split(",") if l.strip()]
+        if search_urls is not None:
+            raw_urls = list(search_urls)
+        elif explicit_locs:
+            from urllib.parse import quote as _url_quote
+            from config.service_urls import service_url as _service_url
+            from src.core.search_preferences import keywords as _search_keywords
+            kws = [k.strip() for k in _search_keywords() if k and k.strip()] or [".NET Developer"]
+            raw_urls = [
+                _service_url("naukri_search_base")
+                + _url_quote(k.replace(" ", "-"))
+                + "-jobs-in-"
+                + _url_quote(loc.replace(" ", "-"))
+                for k in kws
+                for loc in explicit_locs
+            ]
+            if sort_by_date or max_age_days is not None:
+                raw_urls = [
+                    apply_naukri_search_filters(u, sort_by_date=sort_by_date, job_age_days=max_age_days)
+                    for u in raw_urls
+                ]
+        else:
+            raw_urls = naukri_urls(
+                sort_by_date=sort_by_date,
+                job_age_days=max_age_days,
+            )
         if search_urls is not None and sort_by_date:
             urls_to_scrape = [
                 apply_naukri_search_filters(u, sort_by_date=True, job_age_days=max_age_days)
@@ -434,7 +477,9 @@ class NaukriJobScraper:
                             logger.debug(f"Skipping job [{title}]: age {age_days}d exceeds {max_age_days}d cutoff.")
                             continue
 
-                        is_rel, skip_reason = self._is_job_relevant(loc_text, exp_text, profile)
+                        is_rel, skip_reason = self._is_job_relevant(
+                            loc_text, exp_text, profile, target_location=target_location
+                        )
                         if not is_rel:
                             logger.info(f"[FILTERED] Skipping [{title}] @ [{company}]: {skip_reason}")
                             continue
@@ -616,13 +661,15 @@ class NaukriJobScraper:
         ledger = self.load_applied_ledger()
         self.last_session_health = {"healthy": True, "reason": "ok", "message": ""}
         self.last_discovery_stats = {}
+        has_explicit_loc = bool((target_location or "").strip())
         scraped_jobs = await self.scrape_recent_jobs(
             max_age_days=max_age_days,
             max_results=max_discovered,
             excluded_companies=excluded_companies,
             max_pages=max_pages_per_feed,
-            start_feed_index=start_feed_index,
-            saved_feed_pages=saved_feed_pages,
+            start_feed_index=0 if has_explicit_loc else start_feed_index,
+            saved_feed_pages={} if has_explicit_loc else saved_feed_pages,
+            target_location=target_location,
         )
         if not self.last_session_health.get("healthy"):
             return {
@@ -710,12 +757,16 @@ class NaukriJobScraper:
                 hay = f"{cand.get('title', '')} {cand.get('url', '')}".lower()
                 if not any(all(tok in hay for tok in kw.split()) for kw in configured_keywords):
                     return False, "deferred", "Temporarily deferred: does not match current search keywords."
-            # 4. Current location & experience revalidation (defer temporarily so broadening preferences reconsiders)
+            # 4. Current location & experience revalidation (workflow target_location mismatches stay queued)
             loc_text = str(cand.get("location") or "")
             exp_text = str(cand.get("experience") or "")
             if loc_text or exp_text:
-                is_rel, skip_reason = self._is_job_relevant(loc_text, exp_text, profile)
+                is_rel, skip_reason = self._is_job_relevant(
+                    loc_text, exp_text, profile, target_location=target_location
+                )
                 if not is_rel:
+                    if target_location and target_location.strip():
+                        return False, "skip_cycle", f"Workflow target_location '{target_location}' mismatch: {skip_reason}"
                     return False, "deferred", f"Temporarily deferred: {skip_reason}"
             # 5. Elapsed posting age revalidation: only permanently expire beyond retention_days (>=30d);
             # jobs within retention_days but outside current workflow max_age_days stay queued for 30d workflows.
@@ -804,6 +855,7 @@ class NaukriJobScraper:
                 location=target_location,
                 dry_run=dry_run,
                 excluded_companies=excluded_companies,
+                job_info=job,
             )
 
         applied_results, ledger = await execute_leased_apply_cycle(
