@@ -230,6 +230,7 @@ class PendingQuestionsManager:
                 job_url=target_url,
                 location=target_loc,
                 dry_run=is_dry,
+                job_info={**job_info, "job_id": job_id, "url": target_url, "location": target_loc},
             )
 
         from src.automation.apply_cycle_helper import LeaseLostError, run_with_lease_heartbeat
@@ -238,6 +239,7 @@ class PendingQuestionsManager:
             ATTEMPT_SUBMITTED_UNCONFIRMED,
             ATTEMPT_UNKNOWN,
             classify_attempt_state,
+            classify_outcome,
             should_requeue_on_shutdown,
         )
         from src.core.locks import is_shutting_down, register_active_worker, unregister_active_worker
@@ -318,24 +320,11 @@ class PendingQuestionsManager:
                 )
                 return {"status": "deferred_shutdown", "job_id": job_id, "message": "Re-apply deferred cleanly during shutdown."}
 
-            # Update ledger transactionally
-            is_uncertain = bool(
-                app_res.get("uncertain")
-                or res_status == "uncertain"
-                or (
-                    attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
-                    and (
-                        is_shutting_down()
-                        or (not dry_run and res_status not in ("expired", "skipped"))
-                    )
-                )
+            # Update ledger transactionally using centralized outcome classification
+            final_status, q_status, err_msg, attempt_state = classify_outcome(
+                app_res, dry_run=dry_run, is_shutdown=is_shutting_down()
             )
-            if attempt_state == ATTEMPT_CONFIRMED and not is_uncertain:
-                final_status = res_status
-            elif is_uncertain:
-                final_status = "uncertain"
-            else:
-                final_status = res_status
+            is_uncertain = final_status == "uncertain"
 
             entry = {
                 "job_id": job_id,
@@ -346,23 +335,20 @@ class PendingQuestionsManager:
                 "applied_at": datetime.now().isoformat(),
                 "path": app_res.get("path", "path_2_in_app_questionnaire"),
                 "status": final_status,
+                "error_message": err_msg,
                 "dry_run": dry_run,
                 "proof_screenshot": app_res.get("proof_screenshot"),
-                "message": app_res.get("message"),
+                "message": app_res.get("message") or err_msg,
                 "attempt_state": attempt_state,
             }
             if is_uncertain:
-                entry["status"] = "uncertain"
                 entry["uncertain"] = True
-                q_status = "uncertain"
-            else:
-                q_status = "completed" if final_status in ["applied", "applied_successfully", "dry_run_verified"] else "failed"
             complete_job_lease(
                 uid,
                 claim["queue_id"],
                 worker_id,
                 q_status,
-                error_message=app_res.get("message"),
+                error_message=err_msg,
                 dry_run=dry_run,
                 applied_at=entry["applied_at"],
                 proof_screenshot=entry.get("proof_screenshot"),

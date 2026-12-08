@@ -787,9 +787,27 @@ def requeue_deferred_jobs(
             .where(JobQueueItem.user_id == uid, JobQueueItem.status == "deferred")
             .order_by(JobQueueItem.priority.desc(), JobQueueItem.created_at.asc(), JobQueueItem.id.asc())
         ).scalars().all()
+        pending_jids = {
+            jid
+            for jid in s.execute(
+                select(PendingQuestionRecord.job_id).where(PendingQuestionRecord.user_id == uid)
+            ).scalars().all()
+        }
+        needs_answer_jids = {
+            jid
+            for jid in s.execute(
+                select(ApplicationRecord.job_id).where(
+                    ApplicationRecord.user_id == uid,
+                    ApplicationRecord.status == "needs_user_answer",
+                )
+            ).scalars().all()
+        }
+        blocked_reclaim_jids = pending_jids | needs_answer_jids
         for row in deferred_rows:
             if promoted >= available_slots:
                 break
+            if row.job_id in blocked_reclaim_jids:
+                continue
             row_dry = bool((row.payload_json or {}).get("dry_run", True))
             if dry_run is not None and row_dry != bool(dry_run):
                 continue

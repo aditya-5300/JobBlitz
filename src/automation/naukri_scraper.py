@@ -246,8 +246,15 @@ class NaukriJobScraper:
             for t in target_locs:
                 expanded_targets.update(city_aliases.get(t, (t,)))
             loc_lower = loc_text.lower()
-            flexible_tokens = ("remote", "work from home", "wfh", "hybrid", "pan india", "anywhere")
-            if not any(tok in loc_lower for tok in flexible_tokens):
+            pref_locs = [
+                l.strip().lower()
+                for l in (profile.get("preferences", {}) or {}).get("target_locations", [])
+                if l.strip()
+            ]
+            remote_allowed = any(t in ("remote", "work from home", "wfh") for t in (pref_locs + explicit_locs))
+            # Hybrid roles remain tied to their listed city; only true remote/pan-India roles bypass city matching when allowed.
+            is_remote_role = any(tok in loc_lower for tok in ("remote", "work from home", "wfh", "pan india", "anywhere"))
+            if not (remote_allowed and is_remote_role):
                 if not any(t in loc_lower for t in expanded_targets):
                     return False, f"Location '{loc_text}' outside target locations"
 

@@ -253,23 +253,28 @@ class NaukriAutoApplyEngine:
                 result["message"] = "Naukri daily application quota has expired (not submitted)."
                 return result
 
-            # Extract company name and check candidate's exclusion blacklist
+            # Extract company name scoped to JD header (avoid sidebar/similar-job promo cards)
             comp_name = ""
             comp_el = await page.query_selector(
-                "a.comp-name, .company-name, .jd-header-comp-name, [class*='company-name'], .comp-info a"
+                "a.comp-name, .jd-header-comp-name a, .jd-header-comp-name, .styles_jd-header-comp-name__MvDUX a"
             )
             if comp_el:
                 comp_name = (await comp_el.inner_text()).strip()
 
-            if excluded_companies and comp_name:
-                if ProfileRepository.is_company_excluded(comp_name, excluded_companies):
-                    logger.warning(
-                        f"[EXCLUDED] Aborting application: Company '{comp_name}' is in exclusion blacklist."
-                    )
-                    result["path"] = "excluded_company"
-                    result["status"] = "skipped"
-                    result["message"] = f"Company '{comp_name}' matches candidate's company exclusion blacklist."
-                    return result
+            passed_company = str(passed_job_info.get("company") or "").strip()
+            generic_names = {"", "Enterprise AI", "Target Company", "Target Employer"}
+            resolved_company = passed_company if passed_company not in generic_names else (comp_name or "Target Company")
+
+            if excluded_companies and (comp_name or resolved_company):
+                for check_comp in {c for c in (comp_name, resolved_company) if c}:
+                    if ProfileRepository.is_company_excluded(check_comp, excluded_companies):
+                        logger.warning(
+                            f"[EXCLUDED] Aborting application: Company '{check_comp}' is in exclusion blacklist."
+                        )
+                        result["path"] = "excluded_company"
+                        result["status"] = "skipped"
+                        result["message"] = f"Company '{check_comp}' matches candidate's company exclusion blacklist."
+                        return result
 
             # 1. Check if already applied
             already_applied = await self._check_already_applied(page)
@@ -282,14 +287,16 @@ class NaukriAutoApplyEngine:
                 return result
 
             # Extract job card details for metadata tracking
-            title_el = await page.query_selector("h1.jd-header-title, .title, [class*='jd-header-title']")
-            job_title = (await title_el.inner_text()).strip() if title_el else (passed_job_info.get("title") or "GenAI Developer")
+            title_el = await page.query_selector("h1.jd-header-title, .styles_jd-header-title__rZwM1, [class*='jd-header-title']")
+            dom_title = (await title_el.inner_text()).strip() if title_el else ""
+            passed_title = str(passed_job_info.get("title") or "").strip()
+            job_title = passed_title or dom_title or "GenAI Developer"
             nums = re.findall(r"\d{10,}", job_url)
             job_id = str(passed_job_info.get("job_id") or (nums[-1] if nums else abs(hash(job_url))))
             job_info = {
                 "job_id": job_id,
                 "title": job_title,
-                "company": comp_name or passed_job_info.get("company") or "Target Company",
+                "company": resolved_company,
                 "url": job_url,
                 "location": location or passed_job_info.get("location", ""),
             }
@@ -445,8 +452,27 @@ class NaukriAutoApplyEngine:
             except Exception:
                 result["proof_screenshot"] = None
             try:
+                p_url = _urlparse(page.url or "")
+                sanitized_url = f"{p_url.scheme}://{p_url.hostname}{p_url.path}" if p_url.hostname else ""
                 body_diag = ((await page.inner_text("body")) or "")[:240].replace("\n", " ").strip()
-                result["dom_diag"] = body_diag
+                body_diag = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", body_diag)
+                body_diag = re.sub(r"\b(?:\+?\d[\d\s\-]{8,}\d)\b", "[phone]", body_diag)
+                dom_summary = None
+                eval_fn = getattr(page, "evaluate", None)
+                if callable(eval_fn):
+                    try:
+                        dom_summary = await eval_fn(
+                            """() => {
+                                const nodes = Array.from(document.querySelectorAll('div,section,span,p,h1,h2,h3'));
+                                const hit = nodes.reverse().find(n => (n.innerText || '').toLowerCase().includes('applied to') && (n.innerText || '').length < 400);
+                                if (!hit) return null;
+                                return {tag: hit.tagName, id: hit.id || '', cls: String(hit.className || ''), parentCls: hit.parentElement ? String(hit.parentElement.className || '') : ''};
+                            }"""
+                        )
+                    except Exception:
+                        dom_summary = None
+                result["dom_diag"] = f"url={sanitized_url} banner={dom_summary} body={body_diag}"
+                logger.warning(f"[NAUKRI-DIAG] Unconfirmed click sanitized DOM: {result['dom_diag'][:320]}")
             except Exception:
                 pass
             result["path"] = "path_1_easy_apply"
@@ -822,6 +848,8 @@ class NaukriAutoApplyEngine:
             "input[type='text']",
             "input[type='number']",
             "input[class*='input']",
+            "div[contenteditable='true']",
+            "[role='textbox']",
             "textarea",
             ".bot-question-text",
             ".chat-question",
@@ -950,13 +978,46 @@ class NaukriAutoApplyEngine:
                         visible_chips.append(c)
                         chip_texts.append(txt)
 
+            # 1b. Check for Checkbox options + labels inside scope
+            checkbox_els = await scope.query_selector_all("input[type='checkbox']")
+            visible_checkboxes = []
+            checkbox_choices = []
+            for cb in checkbox_els:
+                try:
+                    if not await cb.is_visible():
+                        continue
+                    lbl = ""
+                    eval_cb = getattr(cb, "evaluate", None)
+                    if callable(eval_cb):
+                        try:
+                            lbl = (await eval_cb(
+                                """el => {
+                                    if (el.id) {
+                                        const f = document.querySelector(`label[for="${el.id}"]`);
+                                        if (f && f.innerText) return f.innerText.trim();
+                                    }
+                                    const wrap = el.closest('label');
+                                    if (wrap && wrap.innerText) return wrap.innerText.trim();
+                                    return (el.parentElement && el.parentElement.innerText) ? el.parentElement.innerText.trim() : '';
+                                }"""
+                            )) or ""
+                        except Exception:
+                            lbl = ""
+                    lbl = lbl.strip()
+                    visible_checkboxes.append((cb, lbl))
+                    if lbl and lbl not in checkbox_choices:
+                        checkbox_choices.append(lbl)
+                except Exception:
+                    continue
+
+            all_choices = chip_texts or checkbox_choices
             # Check if answer is known by Profile Repository
-            details = self.profile_repo.get_answer_details(q_text, choices=chip_texts, is_dubai=is_dubai)
+            details = self.profile_repo.get_answer_details(q_text, choices=all_choices, is_dubai=is_dubai)
 
             # If answer is unknown, record to pending questions queue and pause application
             if not details.get("is_known", True) and not (dry_run and step >= 2):
                 logger.warning(
-                    f"[MISSING ANSWER] Unknown question: '{q_text}' (Choices: {chip_texts}). "
+                    f"[MISSING ANSWER] Unknown question: '{q_text}' (Choices: {all_choices}). "
                     f"Pausing application and queuing for candidate input."
                 )
                 settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -974,7 +1035,7 @@ class NaukriAutoApplyEngine:
                         url=(job_info or {}).get("url", page.url),
                         location=(job_info or {}).get("location", ""),
                         question=q_text,
-                        choices=chip_texts,
+                        choices=all_choices,
                         proof_screenshot=str(proof),
                     )
                 except Exception as e:
@@ -983,9 +1044,11 @@ class NaukriAutoApplyEngine:
                 return {
                     "path": "path_2_in_app_questionnaire",
                     "status": "needs_user_answer",
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
                     "message": f"Paused: Question '{q_text}' requires your answer. Prompted in Dashboard.",
                     "missing_question": q_text,
-                    "choices": chip_texts,
+                    "choices": all_choices,
                     "proof_screenshot": str(proof),
                     "dry_run": dry_run,
                 }
@@ -1010,28 +1073,54 @@ class NaukriAutoApplyEngine:
                     step_answered = {"question": q_text, "answer": best_answer, "type": "choice"}
                 await asyncio.sleep(1)
 
-            # 2. Check for Textarea or Text Input inside scope
+            # 2. Check for Textarea, Text/Number Input, or Contenteditable inside scope
             text_input = await scope.query_selector(
-                "input[type='text']:visible, textarea:visible, input[type='number']:visible, input[class*='input']:visible"
+                "input[type='text']:visible, input:not([type]):visible, textarea:visible, "
+                "input[type='number']:visible, input[class*='input']:visible, "
+                "div[contenteditable='true']:visible, [role='textbox']:visible"
             )
-            if text_input and not visible_chips:
+            if text_input and not visible_chips and not visible_checkboxes:
                 answer = details.get("answer") or self.profile_repo.get_answer(q_text, is_dubai=is_dubai)
                 logger.info(f"Formulating text answer for '{q_text}': '{answer}'")
-                await text_input.fill(answer)
+                filled_ok = False
+                try:
+                    await text_input.fill(answer)
+                    filled_ok = True
+                except Exception:
+                    try:
+                        await text_input.click(force=True)
+                        await page.keyboard.type(answer)
+                        filled_ok = True
+                    except Exception:
+                        filled_ok = False
                 try:
                     await text_input.dispatch_event("input")
                     await text_input.dispatch_event("change")
                 except Exception:
                     pass
-                step_answered = {"question": q_text, "answer": answer, "type": "text"}
+                if filled_ok:
+                    step_answered = {"question": q_text, "answer": answer, "type": "text"}
                 await asyncio.sleep(0.5)
 
-            # 3. Check for Checkboxes inside scope
-            checkboxes = await scope.query_selector_all("input[type='checkbox']:visible")
-            for cb in checkboxes:
-                if not await cb.is_checked():
-                    await cb.check()
-                    logger.info("Checked required questionnaire confirmation box.")
+            # 3. Check for Checkboxes matching truthful saved answer (or consent box when no options)
+            if visible_checkboxes:
+                if checkbox_choices:
+                    best_cb_answer = str(details.get("answer") or "").strip().lower()
+                    selected_cbs = []
+                    for cb, lbl in visible_checkboxes:
+                        lbl_l = lbl.lower()
+                        if best_cb_answer and (lbl_l == best_cb_answer or lbl_l in best_cb_answer or best_cb_answer in lbl_l):
+                            if not await cb.is_checked():
+                                await cb.check()
+                            if await cb.is_checked():
+                                selected_cbs.append(lbl)
+                    if selected_cbs:
+                        step_answered = {"question": q_text, "answer": ", ".join(selected_cbs), "type": "checkbox"}
+                else:
+                    for cb, _ in visible_checkboxes:
+                        if not await cb.is_checked():
+                            await cb.check()
+                            logger.info("Checked required questionnaire confirmation box.")
 
             # Click actionable Next / Submit / Send / Save control (never broad div:has-text('Save'))
             next_btn = None

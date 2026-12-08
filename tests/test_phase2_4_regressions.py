@@ -1867,6 +1867,265 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(retry_res["jobs_retried"][0]["path"], "external_unverified")
         self.assertEqual(retry_res["jobs_retried"][0]["status"], "failed")
 
+    def test_39_phase244_5_outcome_integrity_and_needs_user_answer_persistence(self):
+        from src.automation.apply_cycle_helper import execute_leased_apply_cycle
+        from src.automation.pending_questions_manager import PendingQuestionsManager
+        from src.automation.submission_state import ATTEMPT_PRE_SUBMISSION, classify_outcome
+        from src.core.db.store import load_pending_questions, requeue_deferred_jobs
+
+        # 1. Unknown/unconfirmed Live outcomes never default to applied
+        self.assertEqual(classify_outcome({"status": "mystery_x", "attempt_state": ATTEMPT_PRE_SUBMISSION}, dry_run=False)[0], "failed")
+        self.assertEqual(classify_outcome({"status": "applied", "attempt_state": ATTEMPT_PRE_SUBMISSION}, dry_run=False)[0], "uncertain")
+        self.assertEqual(classify_outcome({"status": "needs_user_answer", "attempt_state": ATTEMPT_PRE_SUBMISSION}, dry_run=False)[:2], ("needs_user_answer", "deferred"))
+
+        # 2. Reproduce Dec 9 job 251126026846 (needs_user_answer) through execute_leased_apply_cycle
+        jid = "251126026846"
+        job_payload = {
+            "job_id": jid, "title": ".NET Software Developer", "company": "Vy Systems",
+            "url": f"https://www.naukri.com/job-listings-net-software-developer-vy-systems-pune-{jid}",
+            "location": "Pune, Hyderabad, Bengaluru", "age_days": 7, "dry_run": False,
+        }
+        enqueue_job(self.uid, jid, dry_run=False, payload=job_payload)
+        mgr = PendingQuestionsManager()
+
+        async def _paused_apply(job):
+            mgr.add_pending_question(
+                job_id=jid, title=job["title"], company=job["company"], url=job["url"],
+                location="Pune", question="Please select city", choices=["Hyderabad", "Bengaluru", "Pune"],
+            )
+            return {
+                "path": "path_2_in_app_questionnaire",
+                "status": "needs_user_answer",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": False,
+                "message": "Paused: Question 'Please select city' requires your answer. Prompted in Dashboard.",
+            }
+
+        ledger = load_applications(self.uid)
+        _, updated = asyncio.run(
+            execute_leased_apply_cycle(
+                apply_queue=[job_payload],
+                ledger=ledger,
+                portal="naukri",
+                source_workflow="batch_apply",
+                dry_run=False,
+                excluded_companies=[],
+                apply_fn=_paused_apply,
+                record_fn=lambda k, v: {**ledger, k: v},
+                delay_seconds=0,
+            )
+        )
+        self.assertEqual(updated[jid]["status"], "needs_user_answer")
+        self.assertEqual(get_queue_summary(self.uid).get("deferred", 0), 1)
+        self.assertEqual(get_queue_summary(self.uid).get("completed", 0), 0)
+        self.assertIn(jid, load_pending_questions(self.uid))
+        self.assertIn(jid, mgr.load_pending())
+        # Pending-question deferred job must NOT be automatically reclaimed by requeue_deferred_jobs
+        self.assertEqual(requeue_deferred_jobs(self.uid, dry_run=False), 0)
+        self.assertEqual(get_queue_summary(self.uid).get("deferred", 0), 1)
+
+    def test_40_phase244_5_vy_systems_company_identity_and_sanitized_diag(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.db.store import load_pending_questions
+
+        class _CbEl:
+            def __init__(self, lbl): self._lbl = lbl
+            async def is_visible(self): return True
+            async def is_checked(self): return False
+            async def evaluate(self, js): return self._lbl
+
+        class _DrawerScope:
+            async def is_visible(self): return True
+            async def query_selector_all(self, sel):
+                if "checkbox" in sel:
+                    return [_CbEl("Hyderabad"), _CbEl("Bengaluru"), _CbEl("Pune")]
+                return []
+            async def query_selector(self, sel): return None
+
+        class _Btn:
+            async def is_visible(self): return True
+            async def scroll_into_view_if_needed(self): return None
+            async def click(self, force=False): return None
+
+        class _TextEl:
+            def __init__(self, t): self._t = t
+            async def is_visible(self): return True
+            async def inner_text(self): return self._t
+
+        class _FakeFactory:
+            def __init__(self, *a, **kw): pass
+            async def init_session(self):
+                class _Pg:
+                    url = "https://www.naukri.com/job-listings-net-software-developer-vy-systems-251126026846"
+                    async def goto(self, *a, **k): return None
+                    async def screenshot(self, path=None): return None
+                    async def inner_text(self, sel): return "Applied to .NET Developer user@example.com"
+                    async def query_selector_all(self, sel): return []
+                    async def query_selector(self, sel):
+                        if ".comp-info a" in sel: return _TextEl("LeadSquared")
+                        if ".chatbot_Drawer" in sel: return _DrawerScope()
+                        return None
+                return object(), _Pg()
+            async def close(self): return None
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        with (
+            patch("src.automation.naukri_apply_engine.BrowserFactory", _FakeFactory),
+            patch("src.automation.naukri_scraper.NaukriJobScraper.check_session_health", return_value={"healthy": True}),
+            patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+            patch.object(eng, "_check_already_applied", return_value=False),
+            patch.object(eng, "_is_external_apply_button", return_value=False),
+            patch.object(eng, "_locate_apply_button", return_value=_Btn()),
+            patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+            patch.object(eng, "_check_easy_apply_success", return_value=False),
+            patch.object(eng, "_detect_in_app_questionnaire", side_effect=[True]),
+            patch.object(eng, "_get_current_question_text", return_value="Select relocation city?"),
+            patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": False, "answer": None}),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            res = asyncio.run(eng.apply_to_job(
+                "https://www.naukri.com/job-listings-net-software-developer-vy-systems-251126026846",
+                location="Pune",
+                dry_run=False,
+                job_info={"job_id": "251126026846", "title": ".NET Software Developer", "company": "Vy Systems"},
+            ))
+        self.assertEqual(res["status"], "needs_user_answer")
+        self.assertEqual(res["choices"], ["Hyderabad", "Bengaluru", "Pune"])
+        pq = load_pending_questions(self.uid)["251126026846"]
+        self.assertEqual(pq["company"], "Vy Systems")
+        self.assertEqual(pq["choices"], ["Hyderabad", "Bengaluru", "Pune"])
+
+    def test_41_phase244_5_path2_contenteditable_and_checkbox_selection(self):
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_CONFIRMED
+
+        checked = []
+
+        class _Cb:
+            def __init__(self, lbl):
+                self._lbl = lbl
+                self._c = False
+            async def is_visible(self): return True
+            async def is_checked(self): return self._c
+            async def check(self):
+                self._c = True
+                checked.append(self._lbl)
+            async def evaluate(self, js): return self._lbl
+
+        class _CEInput:
+            async def fill(self, v): raise RuntimeError("not an input")
+            async def click(self, force=False): return None
+            async def dispatch_event(self, ev): return None
+
+        step_idx = {"n": 0}
+
+        class _SaveBtn:
+            async def is_visible(self): return True
+            async def is_disabled(self): return False
+            async def click(self, force=False):
+                step_idx["n"] += 1
+
+        class _Scope:
+            async def is_visible(self): return True
+            async def query_selector_all(self, sel):
+                if "checkbox" in sel and step_idx["n"] == 1:
+                    return [_Cb("Hyderabad"), _Cb("Pune")]
+                return []
+            async def query_selector(self, sel):
+                if "contenteditable" in sel and step_idx["n"] == 0:
+                    return _CEInput()
+                if "button:has-text('Save')" in sel:
+                    return _SaveBtn()
+                return None
+
+        class _KB:
+            def __init__(self): self.typed = []
+            async def type(self, txt): self.typed.append(txt)
+
+        kb = _KB()
+
+        class _Pg:
+            url = "https://www.naukri.com/job-listings-test-100000000950"
+            keyboard = kb
+            async def query_selector(self, sel): return _Scope() if sel == ".chatbot_Drawer" else None
+            async def query_selector_all(self, sel): return []
+
+        eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+        prompts = ["Years in .Net/.net core?", "Select city?"]
+        answers = [{"is_known": True, "answer": "2"}, {"is_known": True, "answer": "Pune"}]
+
+        def _next_prompt(*a, **k):
+            return prompts[min(step_idx["n"], 1)]
+
+        def _next_ans(*a, **k):
+            return answers[min(step_idx["n"], 1)]
+
+        succ = iter([False, False, True])
+        with (
+            patch.object(eng, "_check_easy_apply_success", side_effect=lambda *a, **k: next(succ, True)),
+            patch.object(eng, "_get_current_question_text", side_effect=_next_prompt),
+            patch.object(eng.profile_repo, "get_answer_details", side_effect=_next_ans),
+            patch("src.automation.naukri_apply_engine.asyncio.sleep", return_value=None),
+        ):
+            res = asyncio.run(eng._execute_path_2_questionnaire(_Pg(), is_dubai=False, dry_run=False, timestamp="t41"))
+
+        self.assertEqual(res["status"], "applied")
+        self.assertEqual(res["attempt_state"], ATTEMPT_CONFIRMED)
+        self.assertEqual(kb.typed, ["2"])
+        self.assertEqual(checked, ["Pune"])
+
+    def test_42_phase244_5_hybrid_location_filter_and_remote_preferences(self):
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        prof_no_remote = {"personal": {"years_of_experience": 2}, "preferences": {"target_locations": ["Pune", "Mumbai"]}}
+        prof_with_remote = {"personal": {"years_of_experience": 2}, "preferences": {"target_locations": ["Pune", "Remote"]}}
+
+        # Explicit Pune must reject Hybrid - Bengaluru / Hyderabad unless Pune is listed
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Hybrid - Bengaluru", "2-5 Yrs", prof_no_remote, target_location="Pune")[0])
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Hybrid - Hyderabad, Bengaluru, Gurugram", "2-5 Yrs", prof_with_remote, target_location="Pune")[0])
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Hybrid - Pune, Bengaluru", "2-5 Yrs", prof_no_remote, target_location="Pune")[0])
+        # Remote follows explicit preferences
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Remote", "2-5 Yrs", prof_no_remote, target_location="Pune")[0])
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Remote", "2-5 Yrs", prof_with_remote, target_location="Pune")[0])
+
+        # Out-of-scope Hybrid - Bengaluru stays queued for Autopilot when Pune Batch Apply runs
+        enqueue_job(self.uid, "9900000011", dry_run=False, payload={
+            "job_id": "9900000011", "title": ".NET Developer", "company": "HybridBeng",
+            "url": "https://www.naukri.com/job-listings-net-9900000011",
+            "location": "Hybrid - Bengaluru", "experience": "2-5 Yrs", "age_days": 0, "dry_run": False,
+        })
+        scraper = NaukriJobScraper(headless=True)
+        with (
+            patch.object(NaukriJobScraper, "scrape_recent_jobs", autospec=True, return_value=[]),
+            patch("src.core.profile_repository.ProfileRepository.load", return_value={
+                "personal": {"years_of_experience": 2},
+                "preferences": {"target_locations": ["Pune", "Bengaluru"], "keywords": [".NET Developer"]},
+                "excluded_companies": [],
+            }),
+        ):
+            asyncio.run(scraper.run_autonomous_apply_cycle(max_jobs_to_apply=5, dry_run=False, target_location="Pune", source_workflow="batch_apply"))
+        self.assertEqual(get_queue_summary(self.uid)["queued"], 1)
+
+    def test_43_phase244_5_batch_limit_one_api_enforcement(self):
+        from fastapi.testclient import TestClient
+        from src.api.main import app, _execute_scrape_and_apply
+        from src.automation.naukri_scraper import NaukriJobScraper
+        from config.settings import settings
+
+        html_text = (Path(settings.BASE_DIR) / "src" / "api" / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="1">Apply to Top 1 Job</option>', html_text)
+
+        seen_limits = []
+
+        async def _fake_cycle(self_s, max_jobs_to_apply=100, **kw):
+            seen_limits.append(max_jobs_to_apply)
+            return {"jobs_scraped": 0, "already_applied_skipped": 0, "excluded_companies_skipped": 0, "jobs_targeted": max_jobs_to_apply, "applications_executed": []}
+
+        with patch.object(NaukriJobScraper, "run_autonomous_apply_cycle", autospec=True, side_effect=_fake_cycle):
+            res = asyncio.run(_execute_scrape_and_apply(limit=1, max_age=30, location="Pune", dry_run=True, portals=["naukri"]))
+        self.assertEqual(seen_limits, [1])
+        self.assertEqual(res["jobs_targeted"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

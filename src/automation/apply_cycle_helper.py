@@ -224,10 +224,11 @@ async def execute_leased_apply_cycle(
                     ATTEMPT_SUBMITTED_UNCONFIRMED,
                     ATTEMPT_UNKNOWN,
                     classify_attempt_state,
+                    classify_outcome,
                     should_requeue_on_shutdown,
                 )
 
-                res_status = res.get("status", "applied")
+                res_status = res.get("status", "failed")
                 raw_msg = str(res.get("message") or "")
                 attempt_state = classify_attempt_state(res)
 
@@ -294,41 +295,13 @@ async def execute_leased_apply_cycle(
                     lease_closed = True
                     break
 
-                if (
-                    res.get("uncertain")
-                    or res_status == "uncertain"
-                    or (
-                        res_status in ("failed", "error")
-                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
-                    )
-                    or (
-                        is_shutting_down()
-                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
-                    )
-                    or (
-                        "cannot schedule new futures after shutdown" in raw_msg.lower()
-                        and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
-                    )
-                ):
-                    status = "uncertain"
-                    new_retry = prev_retry
-                    err_msg = raw_msg or "Submission attempted or interrupted with unverified state; marked uncertain."
-                elif res_status == "expired":
-                    status = "expired"
-                    new_retry = prev_retry
-                    err_msg = raw_msg or "Listing expired or unavailable"
-                elif res_status == "skipped":
-                    status = "skipped"
-                    new_retry = prev_retry
-                    err_msg = raw_msg or "Skipped"
-                elif res_status in ("failed", "error"):
-                    status = "failed"
+                status, q_status, err_msg, attempt_state = classify_outcome(
+                    res, dry_run=dry_run, is_shutdown=is_shutting_down()
+                )
+                if status == "failed" and str(res.get("status") or "").lower() in ("failed", "error"):
                     new_retry = prev_retry + 1
-                    err_msg = raw_msg or "Application failed"
                 else:
-                    status = "applied"
                     new_retry = prev_retry
-                    err_msg = None
 
                 entry = {
                     **job,
@@ -344,13 +317,6 @@ async def execute_leased_apply_cycle(
                 }
                 if status == "uncertain":
                     entry["uncertain"] = True
-                    q_status = "uncertain"
-                elif status == "expired":
-                    q_status = "expired"
-                elif status == "skipped":
-                    q_status = "skipped"
-                else:
-                    q_status = "completed" if status == "applied" else "failed"
 
                 complete_job_lease(
                     uid,

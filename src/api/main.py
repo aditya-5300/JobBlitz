@@ -674,9 +674,15 @@ async def naukri_auto_apply_api(req: NaukriApplyRequest):
             lease_seconds=300,
             heartbeat_interval=60.0,
         )
-        res_status = result.get("status", "applied") if isinstance(result, dict) else "failed"
-        q_status = "uncertain" if isinstance(result, dict) and result.get("uncertain") else ("completed" if res_status == "applied" else "failed")
-        complete_job_lease(uid, claim["queue_id"], worker_id, q_status)
+        from src.automation.submission_state import classify_outcome
+        from src.core.locks import is_shutting_down
+
+        _, q_status, err_msg, _ = classify_outcome(
+            result if isinstance(result, dict) else None,
+            dry_run=req.dry_run,
+            is_shutdown=is_shutting_down(),
+        )
+        complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
         return result
     except LeaseLostError as exc:
         return JSONResponse(status_code=409, content={"status": "uncertain", "message": str(exc)})
@@ -1007,6 +1013,7 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
         ATTEMPT_SUBMITTED_UNCONFIRMED,
         ATTEMPT_UNKNOWN,
         classify_attempt_state,
+        classify_outcome,
         should_requeue_on_shutdown,
     )
     from src.core.locks import is_shutting_down
@@ -1213,55 +1220,13 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
                 break
 
             res_path = res.get("path", job.get("path", "unknown"))
-            is_already_applied = (
-                res_path == "already_applied"
-                or res_status == "already_applied"
+            final_status, q_status, err_msg, attempt_state = classify_outcome(
+                res, dry_run=dry_run, is_shutdown=is_shutting_down()
             )
-            if (
-                res.get("uncertain")
-                or res_status == "uncertain"
-                or (
-                    res_status not in ("applied", "submitted", "expired", "skipped", "needs_user_answer")
-                    and not is_already_applied
-                    and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
-                )
-                or (is_shutting_down() and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
-                or ("cannot schedule new futures after shutdown" in raw_msg.lower() and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
-            ):
-                final_status = "uncertain"
-                q_status = "uncertain"
-                err_msg = raw_msg or "Interrupted or uncertain application state."
-            elif res_status == "expired" or res_path == "listing_expired":
-                final_status = "expired"
-                q_status = "expired"
-                err_msg = raw_msg or "Listing expired or closed on Naukri."
-            elif res_status == "skipped":
-                final_status = "skipped"
-                q_status = "skipped"
-                err_msg = raw_msg or "Skipped"
-            elif res_status == "needs_user_answer":
-                final_status = "needs_user_answer"
-                q_status = "failed"
-                err_msg = raw_msg or "Screening question requires candidate input."
-            elif is_already_applied:
+            if res_path == "already_applied" and res_status in ("applied", "already_applied"):
                 final_status = "applied"
-                res_path = "already_applied"
                 q_status = "completed"
                 err_msg = None
-            elif res_status in ("applied", "submitted"):
-                explicit_state = res.get("attempt_state")
-                if dry_run or (explicit_state == ATTEMPT_CONFIRMED or (explicit_state is None and attempt_state == ATTEMPT_CONFIRMED)):
-                    final_status = "applied"
-                    q_status = "completed"
-                    err_msg = None
-                else:
-                    final_status = "uncertain"
-                    q_status = "uncertain"
-                    err_msg = raw_msg or "Live submission lacked confirmed attempt_state."
-            else:
-                final_status = "failed"
-                q_status = "failed"
-                err_msg = raw_msg or "Application failed"
 
             from src.core.json_store import update_json_atomic
             retry_entry = {
@@ -2017,9 +1982,15 @@ async def auto_apply_api(req: AutoApplyRequest):
             lease_seconds=300,
             heartbeat_interval=60.0,
         )
-        res_status = result.get("status", "applied") if isinstance(result, dict) else "failed"
-        q_status = "uncertain" if isinstance(result, dict) and result.get("uncertain") else ("completed" if res_status == "applied" else "failed")
-        complete_job_lease(uid, claim["queue_id"], worker_id, q_status)
+        from src.automation.submission_state import classify_outcome
+        from src.core.locks import is_shutting_down
+
+        _, q_status, err_msg, _ = classify_outcome(
+            result if isinstance(result, dict) else None,
+            dry_run=req.dry_run,
+            is_shutdown=is_shutting_down(),
+        )
+        complete_job_lease(uid, claim["queue_id"], worker_id, q_status, error_message=err_msg)
         return result
     except LeaseLostError as exc:
         return JSONResponse(status_code=409, content={"status": "uncertain", "message": str(exc)})

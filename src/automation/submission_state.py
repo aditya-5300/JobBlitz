@@ -86,3 +86,80 @@ def should_requeue_on_shutdown(
     if not shutdown_signal or res_status not in ("error", "failed"):
         return False
     return classify_attempt_state(result) == ATTEMPT_PRE_SUBMISSION
+
+
+def classify_outcome(
+    result: Optional[Dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    is_shutdown: bool = False,
+) -> tuple[str, str, Optional[str], str]:
+    """Classify an apply result into (status, queue_status, error_message, attempt_state).
+
+    Centralizes explicit status mapping across all workflows so paused, expired,
+    skipped, failed, or unknown outcomes never default to 'applied'.
+    """
+    if not isinstance(result, dict):
+        return "failed", "failed", "Invalid empty application result.", ATTEMPT_UNKNOWN
+
+    res_status = str(result.get("status") or "").strip().lower()
+    res_path = str(result.get("path") or "").strip().lower()
+    raw_msg = str(result.get("message") or "").strip()
+    attempt_state = classify_attempt_state(result)
+    explicit_state = str(result.get("attempt_state") or "").strip().lower()
+    is_already_applied = res_path == "already_applied" or res_status == "already_applied"
+
+    if (
+        result.get("uncertain")
+        or res_status == "uncertain"
+        or (
+            res_status not in (
+                "applied",
+                "submitted",
+                "applied_successfully",
+                "dry_run_verified",
+                "expired",
+                "skipped",
+                "needs_user_answer",
+            )
+            and not is_already_applied
+            and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN)
+        )
+        or (is_shutdown and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
+        or ("cannot schedule new futures after shutdown" in raw_msg.lower() and attempt_state in (ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_UNKNOWN))
+    ):
+        return (
+            "uncertain",
+            "uncertain",
+            raw_msg or "Submission attempted or interrupted with unverified state; marked uncertain.",
+            attempt_state,
+        )
+
+    if res_status == "needs_user_answer":
+        return (
+            "needs_user_answer",
+            "deferred",
+            raw_msg or "Screening question requires candidate input.",
+            attempt_state,
+        )
+
+    if res_status == "expired" or res_path == "listing_expired":
+        return "expired", "expired", raw_msg or "Listing expired or unavailable", attempt_state
+
+    if res_status == "skipped":
+        return "skipped", "skipped", raw_msg or "Skipped", attempt_state
+
+    if is_already_applied:
+        return "applied", "completed", None, attempt_state
+
+    if res_status in ("applied", "submitted", "applied_successfully", "dry_run_verified"):
+        if dry_run or explicit_state == ATTEMPT_CONFIRMED or (explicit_state == "" and attempt_state == ATTEMPT_CONFIRMED):
+            return "applied", "completed", None, ATTEMPT_CONFIRMED
+        return (
+            "uncertain",
+            "uncertain",
+            raw_msg or "Live submission lacked portal confirmation.",
+            attempt_state,
+        )
+
+    return "failed", "failed", raw_msg or "Application failed", attempt_state
