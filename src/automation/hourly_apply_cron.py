@@ -6,6 +6,7 @@ import email
 import json
 import os
 import smtplib
+import uuid
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -158,6 +159,15 @@ class HourlyApplyCron:
     CRON_FILE = UserPath("DATA_DIR", "cron_history.json")
     DEFAULT_INTERVAL_SECONDS = 3600  # 1 hour
     SUPPORTED_PORTALS = ["naukri", "cutshort", "indeed", "wellfound", "hirist"]
+    ON_HOLD_PORTALS = {"cutshort", "indeed", "wellfound", "hirist"}
+
+    @classmethod
+    def _sanitize_portals(cls, portals: Optional[List[str]], dry_run: Optional[bool] = None) -> List[str]:
+        effective_dry = settings.CRON_DRY_RUN if dry_run is None else bool(dry_run)
+        raw = [str(p).strip().lower() for p in (portals or []) if str(p).strip().lower() in cls.SUPPORTED_PORTALS]
+        if not effective_dry:
+            raw = [p for p in raw if p not in cls.ON_HOLD_PORTALS]
+        return raw or ["naukri"]
 
     def __init__(self, recipient_email: str = ""):
         self.DEFAULT_INTERVAL_SECONDS = max(60, settings.CRON_INTERVAL_SECONDS)
@@ -170,13 +180,14 @@ class HourlyApplyCron:
         self.active_portals: List[str] = ["naukri"]
         # Explicit UI-provided dry_run override; falls back to settings.CRON_DRY_RUN when None
         self.dry_run: Optional[bool] = None
+        self.last_cycle_status: Optional[str] = None
+        self.last_cycle_error: Optional[str] = None
         self._cycle_in_progress: bool = False
         self._load_history()
 
     def set_active_portals(self, portals: List[str]) -> None:
         """Dynamically configure which portals the hourly cron aggregates."""
-        valid = [p.strip().lower() for p in portals if p.strip().lower() in self.SUPPORTED_PORTALS]
-        self.active_portals = valid or ["naukri"]
+        self.active_portals = self._sanitize_portals(portals, dry_run=self.dry_run)
 
     def _load_history(self) -> None:
         from src.core.db.store import load_cron_state
@@ -186,10 +197,15 @@ class HourlyApplyCron:
             self.last_run = data.get("last_run")
             self.next_run = data.get("next_run")
             self.total_cycles = data.get("total_cycles", 0)
-            if "active_portals" in data and isinstance(data["active_portals"], list):
-                self.active_portals = data["active_portals"]
             if "dry_run" in data and data["dry_run"] is not None:
                 self.dry_run = data["dry_run"]
+            if "active_portals" in data and isinstance(data["active_portals"], list):
+                self.active_portals = self._sanitize_portals(data["active_portals"], dry_run=self.dry_run)
+            latest = data.get("latest_summary")
+            if isinstance(latest, dict):
+                self.last_cycle_status = latest.get("status")
+                if self.last_cycle_status in ("failed", "paused_error"):
+                    self.last_cycle_error = latest.get("message")
 
     def _compute_initial_delay_seconds(self) -> float:
         """Return remaining cooldown seconds until next_run, or 0.0 if due/missed."""
@@ -232,10 +248,9 @@ class HourlyApplyCron:
         if not profile.get("personal",{}).get("full_name") or not profile.get("personal",{}).get("email") or not profile.get("preferences",{}).get("keywords"):
             return {"status":"needs_profile","message":"Save your name, email and search keywords before starting the scheduler."}
         self.recipient_email=profile["personal"]["email"]
-        if portals:
-            self.active_portals = [p.strip().lower() for p in portals if p.strip()]
         if dry_run is not None:
             self.dry_run = dry_run
+        self.active_portals = self._sanitize_portals(portals or self.active_portals, dry_run=self.dry_run)
 
         if self.is_running and self._task and not self._task.done():
             return {
@@ -271,6 +286,7 @@ class HourlyApplyCron:
         except Exception:
             apply_limit = 100
         return {
+            "scheduler_enabled": self.is_running,
             "is_running": self.is_running and bool(self._task and not self._task.done()),
             "last_run": self.last_run,
             "next_run": self.next_run,
@@ -280,6 +296,8 @@ class HourlyApplyCron:
             "frequency": f"Every {self.DEFAULT_INTERVAL_SECONDS} seconds",
             "dry_run": self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN,
             "apply_limit": apply_limit,
+            "last_cycle_status": self.last_cycle_status,
+            "last_cycle_error": self.last_cycle_error,
         }
 
     @staticmethod
@@ -315,12 +333,16 @@ class HourlyApplyCron:
                 self.recipient_email = ProfileRepository().load().get("personal", {}).get("email", "")
                 cycle_start = datetime.now()
                 self.last_run = cycle_start.isoformat()
-                self.total_cycles += 1
 
                 effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
-                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles} across {self.active_portals} (dry_run={effective_dry_run})...")
-                summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=self.active_portals)
+                effective_portals = self._sanitize_portals(self.active_portals, dry_run=effective_dry_run)
+                self.active_portals = effective_portals
+                logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles + 1} across {effective_portals} (dry_run={effective_dry_run})...")
+                summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=effective_portals)
 
+                self.total_cycles += 1
+                self.last_cycle_status = str(summary.get("status") or "cycle_completed")
+                self.last_cycle_error = None
                 cycle_end = datetime.now()
                 next_dt = self._compute_next_run_after_cycle(cycle_start, cycle_end, self.DEFAULT_INTERVAL_SECONDS)
                 self.next_run = next_dt.isoformat()
@@ -335,7 +357,33 @@ class HourlyApplyCron:
                 logger.info("[CRON] Hourly cron loop cancelled.")
                 break
             except Exception as e:
-                logger.error(f"[CRON] Error during hourly cycle: {e}")
+                err_id = uuid.uuid4().hex[:10]
+                is_integrity = "IntegrityError" in type(e).__name__ or "UNIQUE constraint" in str(e)
+                logger.error(f"[CRON] Error during hourly cycle (ref={err_id}, integrity={is_integrity}): {e}")
+                if is_integrity:
+                    self.is_running = False
+                    self.last_cycle_status = "paused_error"
+                    self.last_cycle_error = f"Queue integrity error (ref: {err_id}). Autopilot paused."
+                    self.next_run = None
+                    self._save_history({
+                        "status": "paused_error",
+                        "error_code": "queue_integrity_error",
+                        "correlation_id": err_id,
+                        "message": self.last_cycle_error,
+                    })
+                    break
+                self.last_cycle_status = "failed"
+                self.last_cycle_error = f"Autopilot cycle failed safely (ref: {err_id})."
+                cycle_end = datetime.now()
+                next_dt = self._compute_next_run_after_cycle(datetime.now(), cycle_end, self.DEFAULT_INTERVAL_SECONDS)
+                self.next_run = next_dt.isoformat()
+                sleep_seconds = max(1.0, (next_dt - cycle_end).total_seconds())
+                self._save_history({
+                    "status": "failed",
+                    "error_code": "cycle_error",
+                    "correlation_id": err_id,
+                    "message": self.last_cycle_error,
+                })
 
             await asyncio.sleep(sleep_seconds)
 
@@ -353,9 +401,8 @@ class HourlyApplyCron:
             }
         self._cycle_in_progress = True
         try:
-            if portals is None:
-                portals = ["naukri"]
-            return await safe_playwright_exec(_execute_scraper_cycle, dry_run, portals, "autopilot")
+            effective_portals = [p.strip().lower() for p in (portals or ["naukri"]) if p.strip()] or ["naukri"]
+            return await safe_playwright_exec(_execute_scraper_cycle, dry_run, effective_portals, "autopilot")
         finally:
             self._cycle_in_progress = False
 

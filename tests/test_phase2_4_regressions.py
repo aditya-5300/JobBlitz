@@ -3839,6 +3839,334 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_67_phase244_11_requeue_production_shape_and_concurrency(self):
+        """Reproduce 380 queued + 233 deferred + Meera duplicate/uncertain conflict and verify concurrent safety."""
+        from concurrent.futures import ThreadPoolExecutor
+        from src.core.db.engine import get_session
+        from src.core.db.models import ApplicationRecord, JobQueueItem
+
+        other_uid = "other_user_isolation_67"
+        with get_session(immediate=True) as s:
+            for i in range(380):
+                s.add(JobQueueItem(
+                    user_id=self.uid, job_id=f"q_{i}", portal="naukri", source_workflow="batch_apply",
+                    title=f"Q {i}", company="Co", url=f"https://www.naukri.com/job-listings-q-{i}",
+                    location="Pune", payload_json={"job_id": f"q_{i}", "dry_run": False},
+                    status="queued", priority=100,
+                ))
+            for i in range(231):
+                s.add(JobQueueItem(
+                    user_id=self.uid, job_id=f"d_{i}", portal="naukri", source_workflow="batch_apply",
+                    title=f"D {i}", company="Co", url=f"https://www.naukri.com/job-listings-d-{i}",
+                    location="Pune", payload_json={"job_id": f"d_{i}", "dry_run": False},
+                    status="deferred", priority=50, last_error="Temporarily deferred",
+                ))
+            # Active leased conflict for d_0
+            s.add(JobQueueItem(
+                user_id=self.uid, job_id="d_0", portal="naukri", source_workflow="batch_apply",
+                title="D 0 leased", company="Co", url="https://www.naukri.com/job-listings-d-0",
+                location="Pune", payload_json={"job_id": "d_0", "dry_run": False},
+                status="leased", priority=90, lease_owner="worker-1",
+            ))
+            # Duplicate deferred row for d_1
+            s.add(JobQueueItem(
+                user_id=self.uid, job_id="d_1", portal="naukri", source_workflow="resolve_question",
+                title="D 1 dup", company="Co", url="https://www.naukri.com/job-listings-d-1",
+                location="Pune", payload_json={"job_id": "d_1", "dry_run": False},
+                status="deferred", priority=40,
+            ))
+            # Meera 251126034129 shape: two deferred rows + one uncertain queue + uncertain application (pending dismissed)
+            s.add(JobQueueItem(
+                user_id=self.uid, job_id="251126034129", portal="naukri", source_workflow="direct_apply",
+                title="", company="", url="https://www.naukri.com/job-listings-dot-net-251126034129",
+                location="Pune", payload_json={"job_id": "251126034129", "dry_run": False},
+                status="deferred", priority=80, last_error="Paused: Question 1",
+            ))
+            s.add(JobQueueItem(
+                user_id=self.uid, job_id="251126034129", portal="naukri", source_workflow="resolve_question",
+                title="Dot Net Developer", company="MNC Group", url="https://www.naukri.com/job-listings-dot-net-251126034129",
+                location="Pune", payload_json={"job_id": "251126034129", "dry_run": False},
+                status="deferred", priority=80, last_error="Paused: Question 2",
+            ))
+            s.add(JobQueueItem(
+                user_id=self.uid, job_id="251126034129", portal="naukri", source_workflow="resolve_question",
+                title="Dot Net Developer", company="MNC Group", url="https://www.naukri.com/job-listings-dot-net-251126034129",
+                location="Pune", payload_json={"job_id": "251126034129", "dry_run": False},
+                status="uncertain", priority=80, last_error="Drawer disappeared",
+            ))
+            s.add(ApplicationRecord(
+                user_id=self.uid, job_id="251126034129", portal="naukri",
+                title="Dot Net Developer", company="MNC Group", url="https://www.naukri.com/job-listings-dot-net-251126034129",
+                location="Pune", status="uncertain", uncertain=True, dry_run=False,
+                extra_json={"attempt_state": "submission_attempted"},
+            ))
+            # User isolation fixture
+            s.add(JobQueueItem(
+                user_id=other_uid, job_id="d_2", portal="naukri", source_workflow="batch_apply",
+                title="Other User", company="Co", url="https://www.naukri.com/job-listings-other",
+                location="Pune", payload_json={"job_id": "d_2", "dry_run": False},
+                status="deferred", priority=50,
+            ))
+
+        def _worker(_idx):
+            return requeue_deferred_jobs(self.uid, max_queue_backlog=1000, dry_run=None, portal="naukri")
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            counts = list(ex.map(_worker, range(4)))
+        self.assertEqual(sum(counts), 230)  # d_1..d_230 promoted once; d_0 leased & Meera blocked
+        self.assertEqual(requeue_deferred_jobs(self.uid, max_queue_backlog=1000, dry_run=None, portal="naukri"), 0)
+
+        with get_session() as s:
+            meera_q = s.query(JobQueueItem).filter_by(user_id=self.uid, job_id="251126034129").order_by(JobQueueItem.id.asc()).all()
+            self.assertEqual([r.status for r in meera_q], ["skipped", "skipped", "uncertain"])
+            self.assertEqual([r.source_workflow for r in meera_q], ["direct_apply", "resolve_question", "resolve_question"])
+            meera_app = s.query(ApplicationRecord).filter_by(user_id=self.uid, job_id="251126034129").one()
+            self.assertEqual(meera_app.status, "uncertain")
+            self.assertTrue(meera_app.uncertain)
+            d0_rows = s.query(JobQueueItem).filter_by(user_id=self.uid, job_id="d_0").all()
+            self.assertEqual(sorted(r.status for r in d0_rows), ["leased", "skipped"])
+            other_row = s.query(JobQueueItem).filter_by(user_id=other_uid, job_id="d_2").one()
+            self.assertEqual(other_row.status, "deferred")
+
+    def test_68_phase244_11_eligibility_modes_and_scheduler_pause(self):
+        """Verify dry-run->live, temporary skips, retry policy, ON HOLD portals, and scheduler pause on integrity error."""
+        from src.core.db.engine import get_session
+        from src.core.db.models import ApplicationRecord, JobQueueItem
+        from src.core.db.store import save_cron_state
+        from src.automation.hourly_apply_cron import HourlyApplyCron
+        from src.api.main import _execute_scrape_and_apply
+
+        with get_session(immediate=True) as s:
+            # 1. Dry-run completed should NOT block live deferred, DOES block dry-run deferred
+            s.add(ApplicationRecord(user_id=self.uid, job_id="dry_to_live", portal="naukri", title="T", company="C", url="u", location="Pune", status="applied", dry_run=True))
+            s.add(JobQueueItem(user_id=self.uid, job_id="dry_to_live", portal="naukri", source_workflow="batch_apply", title="T", company="C", url="u", location="Pune", payload_json={"dry_run": False}, status="deferred", priority=50))
+            # 2. Confirmed live blocks
+            s.add(ApplicationRecord(user_id=self.uid, job_id="live_done", portal="naukri", title="T", company="C", url="u", location="Pune", status="applied", dry_run=False))
+            s.add(JobQueueItem(user_id=self.uid, job_id="live_done", portal="naukri", source_workflow="batch_apply", title="T", company="C", url="u", location="Pune", payload_json={"dry_run": False}, status="deferred", priority=50))
+            # 3. Historical skipped does NOT blanket-block
+            s.add(ApplicationRecord(user_id=self.uid, job_id="hist_skip", portal="naukri", title="T", company="C", url="u", location="Pune", status="skipped", dry_run=False))
+            s.add(JobQueueItem(user_id=self.uid, job_id="hist_skip", portal="naukri", source_workflow="batch_apply", title="T", company="C", url="u", location="Pune", payload_json={"dry_run": False}, status="deferred", priority=50))
+            # 4. Retryable failed (retry_count=1 < 3) allowed; exhausted (retry_count=3) blocked
+            s.add(ApplicationRecord(user_id=self.uid, job_id="retry_ok", portal="naukri", title="T", company="C", url="u", location="Pune", status="failed", retry_count=1, dry_run=False))
+            s.add(JobQueueItem(user_id=self.uid, job_id="retry_ok", portal="naukri", source_workflow="batch_apply", title="T", company="C", url="u", location="Pune", payload_json={"dry_run": False}, status="deferred", priority=50))
+            s.add(ApplicationRecord(user_id=self.uid, job_id="retry_max", portal="naukri", title="T", company="C", url="u", location="Pune", status="failed", retry_count=3, dry_run=False))
+            s.add(JobQueueItem(user_id=self.uid, job_id="retry_max", portal="naukri", source_workflow="batch_apply", title="T", company="C", url="u", location="Pune", payload_json={"dry_run": False}, status="deferred", priority=50, max_attempts=3))
+
+        promoted = requeue_deferred_jobs(self.uid, max_queue_backlog=100, dry_run=False, portal="naukri")
+        self.assertEqual(promoted, 3)  # dry_to_live, hist_skip, retry_ok
+        with get_session() as s:
+            statuses = {r.job_id: r.status for r in s.query(JobQueueItem).filter_by(user_id=self.uid).all()}
+            self.assertEqual(statuses["dry_to_live"], "queued")
+            self.assertEqual(statuses["hist_skip"], "queued")
+            self.assertEqual(statuses["retry_ok"], "queued")
+            self.assertEqual(statuses["live_done"], "skipped")
+            self.assertEqual(statuses["retry_max"], "skipped")
+
+        # Persisted 5-portal cron_state is sanitized to Naukri-only in Live mode
+        save_cron_state(self.uid, {
+            "is_running": False, "dry_run": False,
+            "active_portals": ["naukri", "cutshort", "indeed", "wellfound", "hirist"],
+            "total_cycles": 43,
+        })
+        cron = HourlyApplyCron()
+        self.assertEqual(cron.active_portals, ["naukri"])
+
+        # Queue integrity error pauses Autopilot without incrementing total_cycles or sending email
+        from unittest.mock import AsyncMock
+        from sqlalchemy.exc import IntegrityError
+        async def _run_cron_pause():
+            cron.is_running = True
+            cron.next_run = None
+            with patch.object(cron, "run_single_cycle", side_effect=IntegrityError("stmt", {}, Exception("UNIQUE constraint failed: job_queue.user_id, job_queue.job_id"))), \
+                 patch.object(cron, "_send_email_report", new=AsyncMock()) as m_mail:
+                await cron._cron_loop()
+            self.assertFalse(cron.is_running)
+            self.assertEqual(cron.total_cycles, 43)
+            self.assertEqual(cron.last_cycle_status, "paused_error")
+            self.assertIn("Queue integrity error", cron.last_cycle_error or "")
+            self.assertNotIn("UNIQUE constraint", cron.last_cycle_error or "")
+            m_mail.assert_not_awaited()
+            cron_reloaded = HourlyApplyCron()
+            self.assertEqual(cron_reloaded.last_cycle_status, "paused_error")
+            self.assertEqual(cron_reloaded.total_cycles, 43)
+
+        asyncio.run(_run_cron_pause())
+
+        # Autopilot live mode enforces ON HOLD on secondary portals
+        async def _run_autopilot_hold():
+            from src.automation.hourly_apply_cron import _execute_scraper_cycle
+            res = await _execute_scraper_cycle(dry_run=False, portals=["cutshort"])
+            self.assertEqual(res["portal_results"]["cutshort"]["status"], "disabled_on_hold")
+        asyncio.run(_run_autopilot_hold())
+
+    def test_69_phase244_11_browser_batch_500_scheduler_and_portals(self):
+        """Real-browser test for Naukri-only default portal, HTTP 500 sanitized reset, and paused_error cron UI."""
+        from playwright.async_api import async_playwright
+        html_path = Path(__file__).resolve().parent.parent / "src" / "api" / "templates" / "index.html"
+        html_body = html_path.read_text(encoding="utf-8")
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+                async def _route(route):
+                    url = route.request.url
+                    if url == "https://jobblitz.local/":
+                        await route.fulfill(status=200, content_type="text/html", body=html_body)
+                    elif "/api/cron/status" in url:
+                        await route.fulfill(status=200, content_type="application/json", body=json.dumps({
+                            "scheduler_enabled": False, "is_running": False, "total_cycles": 43,
+                            "dry_run": False, "apply_limit": 25,
+                            "last_cycle_status": "paused_error",
+                            "last_cycle_error": "Queue integrity error (ref: abcd123456). Autopilot paused.",
+                        }))
+                    elif "/api/multi-portal/scrape-and-apply" in url:
+                        await route.fulfill(status=500, content_type="application/json", body=json.dumps({
+                            "status": "error", "error_code": "queue_integrity_error",
+                            "correlation_id": "abcd123456",
+                            "message": "Operation failed safely (queue_integrity_error, ref: abcd123456). Please review server logs or try again later.",
+                        }))
+                    elif url.startswith("https://jobblitz.local/api/"):
+                        await route.fulfill(status=200, content_type="application/json", body="{}")
+                    else:
+                        await route.abort()
+
+                await pg.route("**/*", _route)
+                alerts = []
+                pg.on("dialog", lambda d: (alerts.append(d.message), asyncio.create_task(d.accept())))
+                await pg.goto("https://jobblitz.local/")
+                await pg.wait_for_selector("#portal-naukri")
+
+                # Default portal selection: Naukri only
+                self.assertTrue(await pg.is_checked("#portal-naukri"))
+                for sec in ("cutshort", "indeed", "wellfound", "hirist"):
+                    self.assertFalse(await pg.is_checked(f"#portal-{sec}"))
+
+                # Paused scheduler status badge
+                await pg.evaluate("fetchCronStatus()")
+                self.assertEqual((await pg.locator("#cron-status-badge").inner_text()).strip(), "Paused (Cycle Error)")
+                self.assertEqual((await pg.locator("#hero-stat-autopilot").inner_text()).strip(), "Paused (Cycle Error)")
+
+                # Batch HTTP 500 resets badge, spinner, and button and hides raw SQL
+                await pg.evaluate("runAutonomousScrapeAndApply()")
+                await asyncio.sleep(0.3)
+                self.assertEqual((await pg.locator("#scrape-cycle-badge").inner_text()).strip(), "Cycle Failed")
+                self.assertFalse(await pg.locator("#btn-run-scrape-apply").is_disabled())
+                prog_txt = await pg.locator("#scrape-progress-items").inner_text()
+                self.assertIn("queue_integrity_error", prog_txt)
+                self.assertNotIn("UNIQUE constraint", prog_txt)
+                self.assertNotIn("fa-spin", await pg.locator("#scrape-progress-items").inner_html())
+
+                # Live mode toggle unchecks and disables ON HOLD secondary portals
+                await pg.evaluate("toggleLiveMode()")
+                for sec in ("cutshort", "indeed", "wellfound", "hirist"):
+                    self.assertFalse(await pg.is_checked(f"#portal-{sec}"))
+                    self.assertTrue(await pg.is_disabled(f"#portal-{sec}"))
+                await b.close()
+
+        asyncio.run(_run())
+
+    def test_70_phase244_11_concurrent_batch_autopilot_and_onhold_enforcement(self):
+        """Adversarial test: concurrent Batch+Autopilot lease ownership, mixed queue ops, and Run Now/Batch ON HOLD."""
+        from concurrent.futures import ThreadPoolExecutor
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        from src.automation.apply_cycle_helper import execute_leased_apply_cycle
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.db.engine import get_session
+        from src.core.db.models import ApplicationRecord, JobQueueItem
+        from src.core.db.store import claim_next_job, complete_job_lease, enqueue_jobs_bulk
+
+        # 1. Mixed concurrent requeue + enqueue + claim + complete across threads
+        with get_session(immediate=True) as s:
+            for i in range(6):
+                s.add(JobQueueItem(
+                    user_id=self.uid, job_id=f"mix_{i}", portal="naukri", source_workflow="batch_apply",
+                    title=f"Mix {i}", company="Co", url=f"https://www.naukri.com/job-listings-mix-{i}",
+                    location="Pune", payload_json={"job_id": f"mix_{i}", "dry_run": False},
+                    status="deferred", priority=50 + i,
+                ))
+
+        def _op_requeue():
+            return requeue_deferred_jobs(self.uid, max_queue_backlog=100, dry_run=False, portal="naukri")
+
+        def _op_enqueue():
+            return enqueue_jobs_bulk(
+                self.uid,
+                [{"job_id": f"new_{i}", "title": f"New {i}", "company": "Co", "url": f"https://www.naukri.com/job-listings-new-{i}", "location": "Pune"} for i in range(4)],
+                portal="naukri", source_workflow="autopilot", dry_run=False, max_queue_backlog=100,
+            )
+
+        def _op_claim_complete(worker_name):
+            claimed = claim_next_job(self.uid, worker_id=worker_name, portal="naukri", dry_run=False)
+            if claimed:
+                complete_job_lease(self.uid, claimed["queue_id"], worker_name, final_status="completed", dry_run=False)
+                return claimed["job_id"]
+            return None
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            f1 = ex.submit(_op_requeue)
+            f2 = ex.submit(_op_enqueue)
+            f3 = ex.submit(_op_claim_complete, "w_a")
+            f4 = ex.submit(_op_claim_complete, "w_b")
+            f1.result(); f2.result(); c1 = f3.result(); c2 = f4.result()
+        if c1 and c2:
+            self.assertNotEqual(c1, c2)
+
+        # 2. Full Batch + Autopilot concurrent execution with distinct job ownership & no duplicate submissions
+        submitted_jids = []
+        shared_ledger = {}
+        jobs_pool = [
+            {"job_id": f"conc_{i}", "title": f"Role {i}", "company": f"Co {i}", "url": f"https://www.naukri.com/job-listings-conc-{i}", "location": "Pune"}
+            for i in range(4)
+        ]
+
+        async def _run_batch_autopilot():
+            async def _fake_apply(job):
+                await asyncio.sleep(0.05)
+                submitted_jids.append(job["job_id"])
+                return {"status": "applied", "path": "path_1_easy_apply", "dry_run": False, "uncertain": False}
+
+            def _fake_record(jid, entry):
+                shared_ledger[jid] = entry
+                return shared_ledger
+
+            async def _fake_exec(workflow_name, pool):
+                return await execute_leased_apply_cycle(
+                    apply_queue=list(pool),
+                    ledger=shared_ledger,
+                    portal="naukri",
+                    source_workflow=workflow_name,
+                    dry_run=False,
+                    excluded_companies=[],
+                    apply_fn=_fake_apply,
+                    record_fn=_fake_record,
+                    delay_seconds=0.0,
+                    bypass_quota_guard=True,
+                )
+            (res_batch, _), (res_auto, _) = await asyncio.gather(
+                _fake_exec("batch_apply", jobs_pool),
+                _fake_exec("autopilot", jobs_pool),
+            )
+            self.assertEqual(len(res_batch) + len(res_auto), 4)
+            self.assertEqual(len(submitted_jids), 4)
+            self.assertEqual(len(set(submitted_jids)), 4)
+
+        asyncio.run(_run_batch_autopilot())
+
+        # 3. Verify Run Now + Batch Live ON HOLD enforcement via FastAPI routes
+        import uuid as _uuid
+        client = TestClient(app)
+        reg = client.post("/api/auth/register", json={"email": f"rev70_{_uuid.uuid4().hex[:6]}@example.com", "password": "Password123!@#", "name": "Rev User"})
+        self.assertEqual(reg.status_code, 200, reg.text)
+        r_now = client.post("/api/cron/run-now?dry_run=false&portals=cutshort")
+        self.assertEqual(r_now.status_code, 200)
+        self.assertEqual(r_now.json()["summary"]["portal_results"]["cutshort"]["status"], "disabled_on_hold")
+        r_batch = client.post("/api/multi-portal/scrape-and-apply", json={"portals": ["cutshort"], "limit": 1, "max_age_days": 30, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_batch.status_code, 200)
+        self.assertEqual(r_batch.json()["portal_results"]["cutshort"]["status"], "disabled_on_hold")
+        self.assertEqual(r_batch.json()["jobs_targeted"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

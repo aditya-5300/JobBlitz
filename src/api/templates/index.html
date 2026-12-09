@@ -754,20 +754,20 @@
                                 <input type="checkbox" id="portal-naukri" checked class="rounded bg-slate-950 border-slate-700 text-emerald-600 focus:ring-0">
                                 <span class="text-xs font-semibold text-emerald-400">Naukri</span>
                             </label>
-                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-blue-500/40">
-                                <input type="checkbox" id="portal-cutshort" checked class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0">
+                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-blue-500/40" title="Live automation ON HOLD">
+                                <input type="checkbox" id="portal-cutshort" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0">
                                 <span class="text-xs font-semibold text-blue-400">Cutshort</span>
                             </label>
-                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-sky-500/40">
-                                <input type="checkbox" id="portal-indeed" checked class="rounded bg-slate-950 border-slate-700 text-sky-600 focus:ring-0">
+                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-sky-500/40" title="Live automation ON HOLD">
+                                <input type="checkbox" id="portal-indeed" class="rounded bg-slate-950 border-slate-700 text-sky-600 focus:ring-0">
                                 <span class="text-xs font-semibold text-sky-400">Indeed India</span>
                             </label>
-                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-purple-500/40">
-                                <input type="checkbox" id="portal-wellfound" checked class="rounded bg-slate-950 border-slate-700 text-purple-600 focus:ring-0">
+                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-purple-500/40" title="Live automation ON HOLD">
+                                <input type="checkbox" id="portal-wellfound" class="rounded bg-slate-950 border-slate-700 text-purple-600 focus:ring-0">
                                 <span class="text-xs font-semibold text-purple-400">Wellfound</span>
                             </label>
-                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-amber-500/40">
-                                <input type="checkbox" id="portal-hirist" checked class="rounded bg-slate-950 border-slate-700 text-amber-600 focus:ring-0">
+                            <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 hover:border-amber-500/40" title="Live automation ON HOLD">
+                                <input type="checkbox" id="portal-hirist" class="rounded bg-slate-950 border-slate-700 text-amber-600 focus:ring-0">
                                 <span class="text-xs font-semibold text-amber-400">Hirist</span>
                             </label>
                         </div>
@@ -2881,9 +2881,9 @@
                         portals: selectedPortals
                     })
                 });
-                const data = await res.json();
+                const data = await res.json().catch(() => ({ status: 'error', message: `HTTP ${res.status}` }));
 
-                if (data.status === 'cycle_completed') {
+                if (res.ok && data.status === 'cycle_completed') {
                     badge.innerText = 'Cycle Completed';
                     badge.className = 'px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 font-mono text-[11px]';
 
@@ -2928,9 +2928,20 @@
                     await loadAppliedJobsHistory();
                     await loadPendingQuestions();
                 } else {
-                    alert(`Cycle error: ${data.message}`);
+                    const errMsg = data.message || `Cycle failed (HTTP ${res.status})`;
+                    badge.innerText = data.status === 'quota_blocked' ? 'Quota Blocked' : 'Cycle Failed';
+                    badge.className = 'px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 font-mono text-[11px]';
+                    const errDiv = document.createElement('div');
+                    errDiv.className = 'text-rose-400 p-2 font-mono text-[11px]';
+                    errDiv.textContent = errMsg;
+                    progressList.innerHTML = '';
+                    progressList.appendChild(errDiv);
+                    alert(`Cycle error: ${errMsg}`);
                 }
             } catch (err) {
+                badge.innerText = 'Cycle Failed';
+                badge.className = 'px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 font-mono text-[11px]';
+                progressList.innerHTML = `<div class="text-rose-400 p-2 font-mono text-[11px]">Error executing autonomous auto-apply.</div>`;
                 alert(`Error executing autonomous auto-apply: ${err}`);
             } finally {
                 const days = parseInt(document.getElementById('scrape-max-age')?.value, 10) || 30;
@@ -3841,10 +3852,20 @@
 
                 if (badge && btnText) {
                     if (data.is_running) {
-                        badge.innerText = `Active (Cycles: ${data.total_cycles})`;
-                        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
+                        const failedLast = data.last_cycle_status === 'failed';
+                        badge.innerText = failedLast
+                            ? `Active · Last Cycle Failed (Cycles: ${data.total_cycles})`
+                            : `Active (Cycles: ${data.total_cycles})`;
+                        badge.className = failedLast
+                            ? 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                            : 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
                         btnText.innerText = 'Stop 1-Hour Autopilot';
                         btn.className = 'px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold transition flex items-center space-x-1.5 shadow-md shadow-rose-600/20';
+                    } else if (data.last_cycle_status === 'paused_error') {
+                        badge.innerText = 'Paused (Cycle Error)';
+                        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30';
+                        btnText.innerText = 'Enable 1-Hour Autopilot';
+                        btn.className = 'px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold transition flex items-center space-x-1.5 shadow-md shadow-indigo-600/20';
                     } else {
                         badge.innerText = 'Stopped';
                         badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400';
@@ -3859,10 +3880,10 @@
                     const limStr = data.apply_limit || 100;
                     document.getElementById('hero-stat-autopilot').innerText = data.is_running
                         ? `Active · ${modeStr} · Limit ${limStr} (Cycle #${data.total_cycles})`
-                        : "Standby / Stopped";
+                        : (data.last_cycle_status === 'paused_error' ? "Paused (Cycle Error)" : "Standby / Stopped");
                     document.getElementById('hero-stat-autopilot').className = data.is_running
                         ? (data.dry_run ? "text-sm font-bold text-emerald-400 mt-2" : "text-sm font-bold text-rose-400 mt-2")
-                        : "text-sm font-bold text-slate-400 mt-2";
+                        : (data.last_cycle_status === 'paused_error' ? "text-sm font-bold text-rose-400 mt-2" : "text-sm font-bold text-slate-400 mt-2");
                 }
                 if (document.getElementById('nav-autopilot-pill')) {
                     document.getElementById('nav-autopilot-pill').innerText = data.is_running ? "Autopilot ON" : "Autopilot OFF";
@@ -3963,7 +3984,15 @@
                 // Update the toggle button in the autoapply header
                 const toggleBtn = document.getElementById('btn-live-mode-toggle');
                 if (toggleBtn) { toggleBtn.className = 'px-3.5 py-2 bg-rose-900/40 hover:bg-rose-800/60 text-rose-300 border border-rose-500/40 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition shadow-sm'; }
+                ['cutshort', 'indeed', 'wellfound', 'hirist'].forEach(p => {
+                    const cb = document.getElementById(`portal-${p}`);
+                    if (cb) { cb.checked = false; cb.disabled = true; }
+                });
             } else {
+                ['cutshort', 'indeed', 'wellfound', 'hirist'].forEach(p => {
+                    const cb = document.getElementById(`portal-${p}`);
+                    if (cb) { cb.disabled = false; }
+                });
                 if (badge) { badge.textContent = 'Safe Dry-Run'; badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 border border-amber-500/30 text-amber-300'; }
                 if (liveModeLabel) liveModeLabel.textContent = 'Safe Dry-Run';
                 if (btnLabel) btnLabel.textContent = 'Switch to Live Mode';

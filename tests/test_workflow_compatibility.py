@@ -94,9 +94,18 @@ class WorkflowCompatibilityTests(unittest.TestCase):
    with contextlib.ExitStack() as stack:
     mocks=[stack.enter_context(patch.object(cls,'run_autonomous_apply_cycle',autospec=True,return_value={'jobs_scraped':1,'jobs_targeted':1,'applications_executed':[]})) for cls in classes]
     response=self.client.post('/api/multi-portal/scrape-and-apply',json={'portals':portals,'limit':2,'max_age_days':7,'location':'User city','dry_run':mode,'excluded_companies':['Excluded']})
-    self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json()['jobs_targeted'],5)
-    for mock in mocks:
-     self.assertEqual(mock.await_args.kwargs['dry_run'],mode);self.assertEqual(mock.await_args.kwargs['target_location'],'User city')
+    self.assertEqual(response.status_code,200,response.text)
+    payload=response.json()
+    if mode:
+     self.assertEqual(payload['jobs_targeted'],5)
+     for mock in mocks:
+      self.assertEqual(mock.await_args.kwargs['dry_run'],True);self.assertEqual(mock.await_args.kwargs['target_location'],'User city')
+    else:
+     self.assertEqual(payload['jobs_targeted'],1)
+     self.assertEqual(mocks[0].await_args.kwargs['dry_run'],False);self.assertEqual(mocks[0].await_args.kwargs['target_location'],'User city')
+     for sec,mock in zip(portals[1:],mocks[1:]):
+      self.assertEqual(payload['portal_results'][sec]['status'],'disabled_on_hold')
+      mock.assert_not_awaited()
  def test_11_ledger_delete_cleans_backups(self):
   with self.context():
    data={'to-delete':{'job_id':'to-delete','status':'failed'},'to-keep':{'job_id':'to-keep','status':'applied'}}

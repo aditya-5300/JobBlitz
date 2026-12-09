@@ -771,16 +771,54 @@ def mark_queue_items_status(uid: str, updates: Dict[str, Tuple[str, Optional[str
     return changed
 
 
+def _deferred_block_reason(
+    row: JobQueueItem,
+    *,
+    row_dry: bool,
+    pending_jids: set[str],
+    protected_queue_jids: set[str],
+    app_rec: Optional[ApplicationRecord],
+) -> Optional[str]:
+    """Return an explicit block reason if a deferred queue item must not be reactivated."""
+    if row.job_id in pending_jids:
+        return "pending_question"
+    if row.job_id in protected_queue_jids:
+        return "queue_uncertain"
+    if app_rec is None:
+        return None
+    if _is_blocking_app_record(app_rec, dry_run=row_dry):
+        if app_rec.uncertain or app_rec.status == "uncertain":
+            return "application_uncertain"
+        if not app_rec.dry_run:
+            return "confirmed_live_application"
+        return "dry_run_completed"
+    app_status = str(app_rec.status or "").strip().lower()
+    if app_status in ("needs_user_answer", "needs_review", "in_progress"):
+        return f"application_{app_status}"
+    if app_status == "failed":
+        extra = app_rec.extra_json if isinstance(app_rec.extra_json, dict) else {}
+        attempt_state = str(extra.get("attempt_state") or "").strip().lower()
+        if attempt_state in ("submission_attempted", "submitted_unverified"):
+            return f"protected_{attempt_state}"
+        max_attempts = max(1, int(row.max_attempts or 3))
+        if int(app_rec.retry_count or 0) >= max_attempts:
+            return "retry_limit_reached"
+    return None
+
+
 def requeue_deferred_jobs(
     uid: str,
     max_queue_backlog: int = 1000,
     dry_run: Optional[bool] = None,
+    portal: Optional[str] = None,
 ) -> int:
-    """Promote capacity-deferred jobs back into queued status when backlog slots open."""
+    """Atomically and idempotently promote eligible capacity-deferred jobs back into queued status."""
     ensure_user_migrated(uid)
     backlog_cap = max(1, int(max_queue_backlog or 1000))
+    portal_filter = str(portal or "").strip().lower() or None
     promoted = 0
     with get_session(immediate=True) as s:
+        _reclaim_expired_in_session(s, uid=uid)
         queued_count = int(
             s.execute(
                 select(func.count(JobQueueItem.id)).where(
@@ -798,41 +836,71 @@ def requeue_deferred_jobs(
             .where(JobQueueItem.user_id == uid, JobQueueItem.status == "deferred")
             .order_by(JobQueueItem.priority.desc(), JobQueueItem.created_at.asc(), JobQueueItem.id.asc())
         ).scalars().all()
+        if not deferred_rows:
+            return 0
+
+        active_queue_jids = {
+            jid
+            for jid in s.execute(
+                select(JobQueueItem.job_id).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.status.in_(("queued", "leased")),
+                )
+            ).scalars().all()
+        }
+        protected_queue_jids = {
+            jid
+            for jid in s.execute(
+                select(JobQueueItem.job_id).where(
+                    JobQueueItem.user_id == uid,
+                    JobQueueItem.status == "uncertain",
+                )
+            ).scalars().all()
+        }
         pending_jids = {
             jid
             for jid in s.execute(
                 select(PendingQuestionRecord.job_id).where(PendingQuestionRecord.user_id == uid)
             ).scalars().all()
         }
-        needs_answer_jids = {
-            jid
-            for jid in s.execute(
-                select(ApplicationRecord.job_id).where(
-                    ApplicationRecord.user_id == uid,
-                    ApplicationRecord.status == "needs_user_answer",
-                )
+        app_by_jid = {
+            rec.job_id: rec
+            for rec in s.execute(
+                select(ApplicationRecord).where(ApplicationRecord.user_id == uid)
             ).scalars().all()
         }
-        blocked_reclaim_jids = pending_jids | needs_answer_jids
+
+        promoted_jids: set[str] = set()
         for row in deferred_rows:
-            if promoted >= available_slots:
-                break
-            if row.job_id in blocked_reclaim_jids:
+            if portal_filter and str(row.portal or "").strip().lower() != portal_filter:
                 continue
             row_dry = bool((row.payload_json or {}).get("dry_run", True))
+            block_reason = _deferred_block_reason(
+                row,
+                row_dry=row_dry,
+                pending_jids=pending_jids,
+                protected_queue_jids=protected_queue_jids,
+                app_rec=app_by_jid.get(row.job_id),
+            )
+            if block_reason in ("pending_question", "application_needs_user_answer"):
+                # Preserve deferred status while awaiting user answer so Action Center resolution can reclaim it.
+                continue
+            if block_reason is not None:
+                row.status = "skipped"
+                row.last_error = f"Superseded before requeue ({block_reason}); historical evidence preserved."
+                continue
+            if row.job_id in active_queue_jids or row.job_id in promoted_jids:
+                row.status = "skipped"
+                row.last_error = "Superseded duplicate deferred entry; active or higher-priority queue item retained."
+                continue
             if dry_run is not None and row_dry != bool(dry_run):
                 continue
-            active_conflict = s.execute(
-                select(JobQueueItem.id).where(
-                    JobQueueItem.user_id == uid,
-                    JobQueueItem.job_id == row.job_id,
-                    JobQueueItem.status.in_(("queued", "leased")),
-                )
-            ).scalar_one_or_none()
-            if active_conflict is not None:
+            if promoted >= available_slots:
                 continue
             row.status = "queued"
             row.last_error = None
+            promoted_jids.add(row.job_id)
+            active_queue_jids.add(row.job_id)
             promoted += 1
     return promoted
 

@@ -654,6 +654,7 @@ class NaukriJobScraper:
             uid,
             max_queue_backlog=max_queue_backlog,
             dry_run=(True if dry_run else None),
+            portal="naukri",
         )
         prev_discovery = load_discovery_state(uid)
         start_feed_index = int(prev_discovery.get("feed_cursor", 0) or 0)

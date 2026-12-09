@@ -764,6 +764,16 @@ async def _execute_scrape_and_apply(
     total_applied = 0
     all_executions = []
 
+    # Secondary portals (Cutshort, Indeed, Wellfound, Hirist) live automation is ON HOLD for Naukri-only release
+    for sec_portal in ("cutshort", "indeed", "wellfound", "hirist"):
+        if sec_portal in selected and not dry_run:
+            logger.warning(f"[API] Skipping secondary portal '{sec_portal}' in Live Mode (ON HOLD).")
+            all_results[sec_portal] = {
+                "status": "disabled_on_hold",
+                "message": f"Secondary portal live automation for '{sec_portal}' is currently ON HOLD.",
+            }
+            selected = [p for p in selected if p != sec_portal]
+
     # 1. Naukri
     if "naukri" in selected:
         scraper = NaukriJobScraper(headless=True)
@@ -886,6 +896,24 @@ async def _execute_scrape_and_apply(
     }
 
 
+def _sanitized_error_response(exc: Exception, context: str, status_code: int = 500) -> JSONResponse:
+    """Log technical diagnostics server-side and return a sanitized error payload with correlation ID."""
+    import uuid as _uuid
+    err_id = _uuid.uuid4().hex[:10]
+    is_integrity = "IntegrityError" in type(exc).__name__ or "UNIQUE constraint" in str(exc)
+    error_code = "queue_integrity_error" if is_integrity else "internal_error"
+    logger.error(f"[ERR-{err_id}] {context} ({error_code}): {exc}")
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": "error",
+            "error_code": error_code,
+            "correlation_id": err_id,
+            "message": f"Operation failed safely ({error_code}, ref: {err_id}). Please review server logs or try again later.",
+        },
+    )
+
+
 @app.post("/api/naukri/scrape-and-apply")
 @app.post("/api/multi-portal/scrape-and-apply")
 async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
@@ -907,8 +935,7 @@ async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
         )
         return result
     except Exception as e:
-        logger.error(f"Autonomous multi-portal scrape and apply failed: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return _sanitized_error_response(e, "Autonomous multi-portal scrape and apply failed")
 
 
 @app.get("/api/naukri/applied-jobs")
@@ -1562,8 +1589,7 @@ async def run_cron_now_api(dry_run: bool = False, portals: str = "naukri"):
             "summary": summary,
         }
     except Exception as e:
-        logger.error(f"Error in manual cron run: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        return _sanitized_error_response(e, "Error in manual cron run")
 
 
 class QuotaVerifyRequest(BaseModel):
