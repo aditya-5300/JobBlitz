@@ -2833,6 +2833,482 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_55_phase244_9_real_browser_drawer_removal_navigation_and_green_confirmation(self):
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+
+                    # (a) Drawer removal + green Pro-upsell confirmation "Applied to ..."
+                    pg1 = await ctx.new_page()
+
+                    async def _route1(route):
+                        url = route.request.url
+                        if "naukri.com/job-listings-bp-031226015081" in url:
+                            html = """
+                            <html><body>
+                              <div id="jd-root"><h1>Software Engineer</h1></div>
+                              <div class="chatbot_DrawerContentWrapper">
+                                <div class="botMsg">Are you willing to relocate?</div>
+                                <label><input type="radio" name="reloc" value="Yes" /> Yes</label>
+                                <label><input type="radio" name="reloc" value="No" /> No</label>
+                                <button id="save-btn" type="button" onclick="
+                                  document.querySelector('.chatbot_DrawerContentWrapper').remove();
+                                  const banner = document.createElement('div');
+                                  banner.className = 'apply-confirm-green';
+                                  banner.innerHTML = '<span>Applied to &quot;Software Engineer&quot;</span><div class=&quot;pro-upsell&quot;>Get Naukri Pro</div>';
+                                  document.body.appendChild(banner);
+                                ">Save</button>
+                              </div>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg1.route("**/*", _route1)
+                    await pg1.goto("https://www.naukri.com/job-listings-bp-031226015081")
+                    job_info = {"job_id": "031226015081", "title": "Software Engineer", "company": "BP", "url": "https://www.naukri.com/job-listings-bp-031226015081"}
+                    with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
+                        r1 = await eng._execute_path_2_questionnaire(pg1, is_dubai=False, dry_run=False, timestamp="t55a", job_info=job_info)
+                    self.assertEqual(r1["status"], "applied")
+                    self.assertEqual(r1["attempt_state"], ATTEMPT_CONFIRMED)
+                    self.assertTrue(r1["clicked_apply"])
+
+                    # (b) Full navigation destroying execution context after Save -> JD/history fallback confirms
+                    pg2 = await ctx.new_page()
+
+                    async def _route2(route):
+                        url = route.request.url
+                        if "myapply/historypage" in url:
+                            today_str = datetime.now().strftime("%d %b %Y")
+                            html = f"""
+                            <html><body>
+                              <div id="user-nav"><span>Aditya Profile</span></div>
+                              <div class="history-card" data-job-id="031226015081">
+                                <a href="https://www.naukri.com/job-listings-software-engineer-bp-031226015081">Software Engineer</a>
+                                <span class="company">BP</span>
+                                <span class="status">Application Sent</span>
+                                <span class="date">{today_str}</span>
+                              </div>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        elif "naukri.com/job-listings-bp-031226015081" in url:
+                            html = """
+                            <html><body>
+                              <div class="chatbot_DrawerContentWrapper">
+                                <div class="botMsg">Are you willing to relocate?</div>
+                                <label><input type="radio" name="reloc" value="Yes" /> Yes</label>
+                                <label><input type="radio" name="reloc" value="No" /> No</label>
+                                <button id="save-btn" type="button" onclick="window.location.href='https://www.naukri.com/mnjuser/recommendedjobs';">Save</button>
+                              </div>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        elif "recommendedjobs" in url:
+                            await route.fulfill(status=200, content_type="text/html", body="<html><body><div>Recommended Jobs</div></body></html>")
+                        else:
+                            await route.abort()
+
+                    await pg2.route("**/*", _route2)
+                    await pg2.goto("https://www.naukri.com/job-listings-bp-031226015081")
+                    with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
+                        r2 = await eng._execute_path_2_questionnaire(pg2, is_dubai=False, dry_run=False, timestamp="t55b", job_info=job_info)
+                    self.assertEqual(r2["status"], "applied")
+                    self.assertEqual(r2["attempt_state"], ATTEMPT_CONFIRMED)
+                    self.assertTrue(r2["clicked_apply"])
+
+                    # (c) Drawer removed with no confirmation anywhere -> uncertain, never Screening Question
+                    pg3 = await ctx.new_page()
+
+                    async def _route3(route):
+                        url = route.request.url
+                        if "naukri.com/job-listings-bp-031226015081" in url:
+                            html = """
+                            <html><body>
+                              <div class="chatbot_DrawerContentWrapper">
+                                <div class="botMsg">Are you willing to relocate?</div>
+                                <label><input type="radio" name="reloc" value="Yes" /> Yes</label>
+                                <label><input type="radio" name="reloc" value="No" /> No</label>
+                                <button id="save-btn" type="button" onclick="document.querySelector('.chatbot_DrawerContentWrapper').remove();">Save</button>
+                              </div>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.fulfill(status=200, content_type="text/html", body="<html><body><div>Empty</div></body></html>")
+
+                    await pg3.route("**/*", _route3)
+                    await pg3.goto("https://www.naukri.com/job-listings-bp-031226015081")
+                    with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
+                        r3 = await eng._execute_path_2_questionnaire(pg3, is_dubai=False, dry_run=False, timestamp="t55c", job_info=job_info)
+                    self.assertEqual(r3["status"], "uncertain")
+                    self.assertEqual(r3["attempt_state"], ATTEMPT_SUBMITTED_UNCONFIRMED)
+                    self.assertNotEqual(r3.get("missing_question"), "Screening Question")
+                    self.assertTrue(Path(r3["proof_screenshot"]).exists())
+
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_56_phase244_9_fallback_rejects_wrong_id_same_title_stale_and_auth_loss(self):
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                job_info = {
+                    "job_id": "031226015081",
+                    "title": "Software Engineer",
+                    "company": "BP",
+                    "url": "https://www.naukri.com/job-listings-software-engineer-bp-031226015081",
+                }
+                today_str = datetime.now().strftime("%d %b %Y")
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+
+                    scenario = {"mode": "wrong_id"}
+
+                    async def _route(route):
+                        url = route.request.url
+                        if "naukri.com/job-listings-" in url:
+                            await route.fulfill(status=200, content_type="text/html", body="<html><body><button>Apply</button></body></html>")
+                        elif "myapply/historypage" in url:
+                            m = scenario["mode"]
+                            if m == "wrong_id":
+                                body = f"""<html><body><div class="card"><a href="https://www.naukri.com/job-listings-software-engineer-bp-999999999999">Software Engineer</a><span>BP</span><span>Application Sent</span><span>{today_str}</span></div></body></html>"""
+                            elif m == "same_title_no_id":
+                                body = f"""<html><body><script>var other='031226015081';</script><div class="card"><a href="https://www.naukri.com/job-listings-software-engineer-bp-888888888888">Software Engineer</a><span>BP</span><span>Application Sent</span><span>{today_str}</span></div></body></html>"""
+                            elif m == "stale_date":
+                                body = """<html><body><div class="card"><a href="https://www.naukri.com/job-listings-software-engineer-bp-031226015081">Software Engineer</a><span>BP</span><span>Application Sent</span><span>01 Jan 2024</span></div></body></html>"""
+                            else:  # auth_lost
+                                await route.fulfill(status=200, content_type="text/html", body="<html><body><form><input id='usernameField' type='text' /><input type='password' /><button>Login to Naukri</button></form></body></html>")
+                                return
+                            await route.fulfill(status=200, content_type="text/html", body=body)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+
+                    for mode in ("wrong_id", "same_title_no_id", "stale_date", "auth_lost"):
+                        scenario["mode"] = mode
+                        ok, _proof, reason = await eng._verify_submission_fallback(
+                            pg, job_info=job_info, timestamp=f"t56_{mode}", pre_apply_verified=True
+                        )
+                        self.assertFalse(ok, f"Fallback unexpectedly succeeded for {mode}")
+                        if mode == "auth_lost":
+                            self.assertEqual(reason, "auth_lost")
+
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_57_phase244_9_resolve_and_reapply_lifecycle_and_needs_review_ui(self):
+        from unittest.mock import AsyncMock
+        from playwright.async_api import async_playwright
+        from src.automation.pending_questions_manager import PendingQuestionsManager
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
+
+        enqueue_job(self.uid, "031226015081", dry_run=False, payload={
+            "job_id": "031226015081",
+            "title": "Software Engineer",
+            "company": "BP",
+            "url": "https://www.naukri.com/job-listings-bp-031226015081",
+            "location": "Pune",
+            "source_workflow": "manual",
+        })
+        mgr = PendingQuestionsManager()
+        mgr.add_pending_question(
+            job_id="031226015081",
+            title="Software Engineer",
+            company="BP",
+            url="https://www.naukri.com/job-listings-bp-031226015081",
+            location="Pune",
+            question="Are you currently living in or ready to relocate to Pune?",
+        )
+
+        # (a) Uncertain outcome -> retains pending question as needs_review, updates DB/JSON/queue parity
+        fake_uncertain = {
+            "status": "uncertain",
+            "error_type": "uncertain",
+            "message": "Submission status unverified after Apply click.",
+            "clicked_apply": True,
+            "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+            "path": "path_2_questionnaire",
+        }
+        with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", new=AsyncMock(return_value=fake_uncertain)):
+            res1 = asyncio.run(mgr.resolve_and_reapply("031226015081", "Are you currently living in or ready to relocate to Pune?", "Yes"))
+        self.assertEqual(res1["status"], "uncertain")
+        pending = mgr.load_pending()
+        self.assertIn("031226015081", pending)
+        self.assertEqual(pending["031226015081"]["status"], "needs_review")
+        apps_after = load_applications(self.uid)
+        self.assertEqual(apps_after["031226015081"]["status"], "uncertain")
+        self.assertEqual(apps_after["031226015081"]["attempt_state"], ATTEMPT_SUBMITTED_UNCONFIRMED)
+        with db_engine.get_session() as s:
+            q_row = s.query(JobQueueItem).filter_by(user_id=self.uid, job_id="031226015081").first()
+            self.assertIsNotNone(q_row)
+            self.assertEqual(q_row.status, "uncertain")
+
+        # (b) Second resolve_and_reapply while needs_review must be blocked (non-retryable)
+        with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job") as mock_apply:
+            res2 = asyncio.run(mgr.resolve_and_reapply("031226015081", "Are you currently living in or ready to relocate to Pune?", "Yes"))
+        mock_apply.assert_not_called()
+        self.assertEqual(res2["status"], "uncertain")
+
+        # (c) Separate job with verified applied -> removes pending question and logs confirmed application
+        enqueue_job(self.uid, "991226015082", dry_run=False, payload={
+            "job_id": "991226015082",
+            "title": "Backend Engineer",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-acme-991226015082",
+            "location": "Pune",
+            "source_workflow": "manual",
+        })
+        mgr.add_pending_question(
+            job_id="991226015082",
+            title="Backend Engineer",
+            company="Acme",
+            url="https://www.naukri.com/job-listings-acme-991226015082",
+            location="Pune",
+            question="Years of C# experience?",
+        )
+        fake_applied = {
+            "success": True,
+            "status": "applied",
+            "message": "Successfully applied via Path 2",
+            "clicked_apply": True,
+            "attempt_state": ATTEMPT_CONFIRMED,
+            "path": "path_2_questionnaire",
+        }
+        with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", new=AsyncMock(return_value=fake_applied)):
+            res3 = asyncio.run(mgr.resolve_and_reapply("991226015082", "Years of C# experience?", "2"))
+        self.assertEqual(res3["status"], "resolved_and_applied")
+        self.assertNotIn("991226015082", mgr.load_pending())
+
+        # (d) Real-browser UI test for Action Center rendering of needs_review vs pending
+        async def _ui():
+            index_path = Path(r"D:\JobBlitz\src\api\templates\index.html")
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+
+                async def _route(route):
+                    url = route.request.url
+                    if url.endswith("/api/naukri/pending-questions"):
+                        await route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"questions": list(mgr.load_pending().values())}),
+                        )
+                    elif url.startswith("http://127.0.0.1:8000/api/"):
+                        await route.fulfill(status=200, content_type="application/json", body="{}")
+                    elif url == "http://127.0.0.1:8000/":
+                        await route.fulfill(status=200, content_type="text/html", body=index_path.read_text(encoding="utf-8"))
+                    else:
+                        await route.abort()
+
+                await pg.route("**/*", _route)
+                await pg.goto("http://127.0.0.1:8000/")
+                await pg.evaluate("loadPendingQuestions()")
+                await pg.wait_for_timeout(150)
+                container_text = await pg.locator("#pending-questions-list").inner_text()
+                self.assertIn("Needs Review (Non-Retryable)", container_text)
+                self.assertNotIn("Save & Re-Apply Now", container_text)
+                self.assertIn("Dismiss", container_text)
+                await b.close()
+
+        asyncio.run(_ui())
+
+    def test_58_phase244_9_narrow_relocation_alias(self):
+        import copy
+        from src.core.profile_repository import ProfileRepository
+
+        repo = ProfileRepository()
+        profile_data = copy.deepcopy(ProfileRepository.DEFAULT_PROFILE)
+        profile_data["personal"] = {"current_location": "Pune, India"}
+        profile_data["preferences"] = {"target_locations": ["Pune", "Bengaluru"]}
+        with patch.object(repo, "load", return_value=profile_data):
+            pune_res = repo.get_answer_details(
+                "Are you currently living in or ready to relocate to Pune ?",
+                choices=["Yes", "No"],
+            )
+            self.assertTrue(pune_res["is_known"])
+            self.assertEqual(pune_res["answer"], "Yes")
+
+            chennai_res = repo.get_answer_details(
+                "Are you currently living in or ready to relocate to Chennai ?",
+                choices=["Yes", "No"],
+            )
+            self.assertFalse(chennai_res["is_known"])
+            self.assertEqual(chennai_res["answer"], "")
+
+    def test_59_phase244_9_adversarial_confirmation_sidebar_negative_and_wrong_job(self):
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                job_info = {
+                    "job_id": "031226015081",
+                    "title": "Software Engineer",
+                    "company": "BP",
+                    "url": "https://www.naukri.com/job-listings-software-engineer-bp-031226015081",
+                }
+                today_str = datetime.now().strftime("%d %b %Y")
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+
+                    # 1. Sidebar noise + negative banner must NOT count as Applied
+                    await pg.set_content("""
+                        <html><body>
+                          <div class="similar-jobs"><span>Applied to "Software Engineer"</span></div>
+                          <div class="apply-status">Application unsuccessful. Please try again.</div>
+                        </body></html>
+                    """)
+                    self.assertFalse(await eng._check_easy_apply_success(pg, job_info=job_info))
+
+                    # 2. Pre-existing application (pre_apply_verified=False) must reject fallback
+                    ok_pre, _, reason_pre = await eng._verify_submission_fallback(
+                        pg, job_info=job_info, timestamp="t59_pre", pre_apply_verified=False
+                    )
+                    self.assertFalse(ok_pre)
+                    self.assertEqual(reason_pre, "unverified_preconditions")
+
+                    # 3. Quota error on JD, prefix-superset job ID, and non-applied status card must reject fallback
+                    scenario = {"mode": "quota"}
+
+                    async def _route(route):
+                        url = route.request.url
+                        m = scenario["mode"]
+                        if "naukri.com/job-listings-" in url:
+                            if m == "quota":
+                                body = "<html><body><div>Daily application limit reached. Quota exceeded.</div></body></html>"
+                            else:
+                                body = "<html><body><button>Apply</button></body></html>"
+                            await route.fulfill(status=200, content_type="text/html", body=body)
+                        elif "myapply/historypage" in url:
+                            if m == "prefix_id":
+                                body = f"""<html><body><div class="card"><a href="https://www.naukri.com/job-listings-software-engineer-bp-03122601508199">Software Engineer</a><span>BP</span><span>Application Sent</span><span>{today_str}</span></div></body></html>"""
+                            else:  # not_applied_status
+                                body = f"""<html><body><div class="card" data-job-id="031226015081"><span>Software Engineer</span><span>BP</span><span>Viewed - Not Applied</span><span>{today_str}</span></div></body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=body)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+
+                    ok_q, _, reason_q = await eng._verify_submission_fallback(
+                        pg, job_info=job_info, timestamp="t59_q", pre_apply_verified=True
+                    )
+                    self.assertFalse(ok_q)
+                    self.assertEqual(reason_q, "quota_blocked")
+
+                    for mode in ("prefix_id", "not_applied_status"):
+                        scenario["mode"] = mode
+                        ok_m, _, _ = await eng._verify_submission_fallback(
+                            pg, job_info=job_info, timestamp=f"t59_{mode}", pre_apply_verified=True
+                        )
+                        self.assertFalse(ok_m, f"Fallback unexpectedly accepted {mode}")
+
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_60_phase244_9_adversarial_dismiss_preserves_uncertain_history_and_blocks_reapply(self):
+        from unittest.mock import AsyncMock
+        from src.automation.pending_questions_manager import PendingQuestionsManager
+        from src.automation.submission_state import ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.core.db.store import classify_job_block_status
+
+        jid = "031226015089"
+        enqueue_job(self.uid, jid, dry_run=False, payload={
+            "job_id": jid,
+            "title": "Software Engineer",
+            "company": "BP",
+            "url": f"https://www.naukri.com/job-listings-bp-{jid}",
+            "location": "Pune",
+            "source_workflow": "manual",
+        })
+        mgr = PendingQuestionsManager()
+        mgr.add_pending_question(
+            job_id=jid,
+            title="Software Engineer",
+            company="BP",
+            url=f"https://www.naukri.com/job-listings-bp-{jid}",
+            location="Pune",
+            question="Are you currently living in or ready to relocate to Pune?",
+        )
+        fake_uncertain = {
+            "status": "uncertain",
+            "error_type": "uncertain",
+            "message": "Submission status unverified after Apply click.",
+            "clicked_apply": True,
+            "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+            "path": "path_2_in_app_questionnaire",
+        }
+        with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job", new=AsyncMock(return_value=fake_uncertain)):
+            asyncio.run(mgr.resolve_and_reapply(jid, "Are you currently living in or ready to relocate to Pune?", "Yes"))
+
+        # Dismiss from pending_questions
+        self.assertTrue(mgr.remove_pending(jid))
+        self.assertNotIn(jid, mgr.load_pending())
+
+        # Application history remains preserved as uncertain and blocks reapplication
+        apps = load_applications(self.uid)
+        self.assertIn(jid, apps)
+        self.assertEqual(apps[jid]["status"], "uncertain")
+        self.assertEqual(apps[jid]["attempt_state"], ATTEMPT_SUBMITTED_UNCONFIRMED)
+        block_code, _ = classify_job_block_status(self.uid, jid)
+        self.assertEqual(block_code, "uncertain")
+
+        with patch("src.automation.naukri_apply_engine.NaukriAutoApplyEngine.apply_to_job") as mock_apply:
+            res_after = asyncio.run(mgr.resolve_and_reapply(jid, "Are you currently living in or ready to relocate to Pune?", "Yes"))
+        mock_apply.assert_not_called()
+        self.assertIn(res_after.get("status"), ("uncertain", "error", "busy_or_applied"))
+
+    def test_61_phase244_9_adversarial_relocation_rejects_substrings_and_unlisted_cities(self):
+        import copy
+        from src.core.profile_repository import ProfileRepository
+
+        repo = ProfileRepository()
+        profile_data = copy.deepcopy(ProfileRepository.DEFAULT_PROFILE)
+        profile_data["personal"] = {"current_location": "Pune, India"}
+        profile_data["preferences"] = {"target_locations": ["Pune", "Hyderabad"]}
+        with patch.object(repo, "load", return_value=profile_data):
+            for bad_city in ("India", "Pu", "bad", "Mumbai"):
+                res = repo.get_answer_details(
+                    f"Are you currently living in or ready to relocate to {bad_city} ?",
+                    choices=["Yes", "No"],
+                )
+                self.assertFalse(res["is_known"], f"Substring/unlisted city '{bad_city}' unexpectedly matched")
+                self.assertEqual(res["answer"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

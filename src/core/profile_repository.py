@@ -87,6 +87,19 @@ class ProfileRepository:
                 numeric=personal.get("years_of_experience");value=numeric
             elif any(term in q for term in ("tell us about yourself","professional summary","introduce yourself")):
                 value=profile.get("summary")
+            elif any(p in q for p in ("living in or ready to relocate to","willing to relocate to","ready to relocate to")):
+                m_city=re.search(r"relocate\s+to\s+([a-z\s]+)",q)
+                if m_city:
+                    asked_city=re.sub(r"\s+"," ",m_city.group(1).strip(" ?.,")).casefold()
+                    raw_locs=[personal.get("current_location")]+list(profile.get("preferences",{}).get("target_locations") or [])
+                    allowed_cities=set()
+                    for raw in raw_locs:
+                        if not raw: continue
+                        city_part=re.split(r"[,/(-]",str(raw))[0].strip().casefold()
+                        city_part=re.sub(r"\s+"," ",city_part)
+                        if city_part: allowed_cities.add(city_part)
+                    if asked_city and asked_city in allowed_cities:
+                        value="Yes";reason="profile:relocation_target_match"
             else:
                 mapping={"linkedin":profile["urls"].get("linkedin"),"github":profile["urls"].get("github"),"portfolio":profile["urls"].get("portfolio"),"current location":personal.get("current_location"),"current city":personal.get("current_location"),"gender":personal.get("gender"),"degree":profile["education"].get("degree"),"highest qualification":profile["education"].get("degree")}
                 value=next((item for key,item in mapping.items() if key in q),None)

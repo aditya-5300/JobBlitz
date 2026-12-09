@@ -515,6 +515,18 @@ class NaukriAutoApplyEngine:
                 result["proof_screenshot"] = None
                 return result
 
+            # Bounded read-only JD/history fallback when immediate toast was not caught
+            fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
+                page, job_info=job_info, timestamp=timestamp, pre_apply_verified=(not pre_click_applied)
+            )
+            if fb_ok:
+                result["path"] = "path_1_easy_apply"
+                result["status"] = "applied"
+                result["attempt_state"] = ATTEMPT_CONFIRMED
+                result["proof_screenshot"] = fb_shot
+                result["message"] = f"Live application verified via {fb_src}."
+                return result
+
             # Capture diagnostic screenshot & sanitized DOM snippet for unconfirmed live clicks (never click Apply twice).
             settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
             uncertain_shot = settings.SCREENSHOTS_DIR / f"naukri_uncertain_{timestamp}.png"
@@ -923,6 +935,8 @@ class NaukriAutoApplyEngine:
             ".naukri-toast",
             "[class*='apply-status']",
             "[class*='toast']",
+            "span:has-text('Applied to')",
+            "div:has-text('Applied to')",
         ]
         negative_phrases = (
             "unsuccessful",
@@ -954,6 +968,14 @@ class NaukriAutoApplyEngine:
             try:
                 el = await page.query_selector(sel)
                 if el and await el.is_visible():
+                    try:
+                        in_sidebar = await el.evaluate(
+                            "e => !!e.closest('.similar-jobs, .sim-jobs, .srp-jobtuple-wrapper, [class*=\"similar\"], [class*=\"recommend\"], [class*=\"sidebar\"]')"
+                        )
+                        if in_sidebar:
+                            continue
+                    except Exception:
+                        pass
                     raw_txt = (await el.inner_text()).strip().lower()
                     # Extract the scoped confirmation heading before promotional Pro-upsell footer text.
                     heading_txt = raw_txt.splitlines()[0].strip() if raw_txt else ""
@@ -998,6 +1020,14 @@ class NaukriAutoApplyEngine:
                 try:
                     el = await page.query_selector(sel)
                     if el and await el.is_visible():
+                        try:
+                            in_sidebar = await el.evaluate(
+                                "e => !!e.closest('.similar-jobs, .sim-jobs, .srp-jobtuple-wrapper, [class*=\"similar\"], [class*=\"recommend\"], [class*=\"sidebar\"]')"
+                            )
+                            if in_sidebar:
+                                continue
+                        except Exception:
+                            pass
                         txt = (await el.inner_text()).strip().lower()
                         if txt == "applied" or "already applied" in txt or "applied on" in txt:
                             return True
@@ -1065,6 +1095,190 @@ class NaukriAutoApplyEngine:
 
         return False
 
+    @staticmethod
+    def _is_context_loss_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "dom.describenode",
+                "cannot find context with specified id",
+                "execution context was destroyed",
+                "element is not attached",
+                "node is detached",
+            )
+        )
+
+    async def _resolve_active_drawer(self, page: Page):
+        """Resolve the currently visible Path 2 questionnaire drawer fresh on each step."""
+        for sel in (
+            ".chatbot-container",
+            ".chatbot_Drawer",
+            "form#chatbot-form",
+            "div[class*='chatbot']",
+            ".apply-dialog",
+            ".qna-container",
+        ):
+            try:
+                cand = await page.query_selector(sel)
+                if cand and await cand.is_visible():
+                    return cand
+            except Exception:
+                pass
+        return None
+
+    async def _verify_submission_fallback(
+        self,
+        page: Page,
+        *,
+        job_info: Optional[Dict[str, Any]] = None,
+        timestamp: str = "",
+        pre_apply_verified: bool = False,
+    ) -> tuple[bool, Optional[str], str]:
+        """Bounded read-only JD/history confirmation fallback after possible submission."""
+        info = dict(job_info or {})
+        target_jid = str(info.get("job_id") or "").strip()
+        target_url = str(info.get("url") or "").strip()
+        target_title = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(info.get("title") or "").lower())).strip()
+        target_comp = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(info.get("company") or "").lower())).strip()
+
+        if not pre_apply_verified or not target_jid or not target_url or "naukri.com/job-listings-" not in target_url.lower():
+            return False, None, "unverified_preconditions"
+
+        try:
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            await asyncio.sleep(1.5)
+            auth = await self.check_page_authenticated(page)
+            if not auth.get("healthy"):
+                return False, None, "auth_lost"
+            if await self._detect_daily_quota_limit(page):
+                return False, None, "quota_blocked"
+            landed = (page.url or "").lower()
+            land_nums = re.findall(r"\d{6,}", landed)
+            if land_nums and target_jid not in land_nums:
+                return False, None, "redirect_mismatch"
+            if await self._assess_already_applied(page) == "already_applied":
+                settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_jd_{timestamp}.png"
+                try:
+                    await page.screenshot(path=str(shot))
+                    return True, str(shot), "jd_already_applied"
+                except Exception:
+                    return True, None, "jd_already_applied"
+        except Exception:
+            pass
+
+        if not target_title or not target_comp:
+            return False, None, "missing_target_identity"
+
+        captured_records: List[Dict[str, Any]] = []
+
+        def _on_response(resp):
+            try:
+                if "myapply" in (resp.url or "").lower() and resp.status == 200:
+                    ct = (resp.headers or {}).get("content-type", "").lower()
+                    if "json" in ct:
+                        asyncio.create_task(_read_json(resp))
+            except Exception:
+                pass
+
+        async def _read_json(resp):
+            try:
+                payload = await resp.json()
+                if isinstance(payload, dict):
+                    for key in ("jobs", "data", "applies", "jobList", "history"):
+                        val = payload.get(key)
+                        if isinstance(val, list):
+                            captured_records.extend(x for x in val if isinstance(x, dict))
+                elif isinstance(payload, list):
+                    captured_records.extend(x for x in payload if isinstance(x, dict))
+            except Exception:
+                pass
+
+        on_fn = getattr(page, "on", None)
+        if callable(on_fn):
+            on_fn("response", _on_response)
+        try:
+            await page.goto("https://www.naukri.com/myapply/historypage", wait_until="domcontentloaded", timeout=25000)
+            await asyncio.sleep(2.0)
+            auth = await self.check_page_authenticated(page)
+            if not auth.get("healthy"):
+                return False, None, "auth_lost"
+
+            today_tokens = (
+                "today",
+                "just now",
+                datetime.now().strftime("%d %b '%y").lower(),
+                datetime.now().strftime("%d %b %Y").lower(),
+                datetime.now().strftime("%Y-%m-%d"),
+            )
+
+            for rec in captured_records:
+                rec_id = str(rec.get("jobId") or rec.get("job_id") or rec.get("id") or "").strip()
+                if rec_id != target_jid:
+                    continue
+                r_title = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(rec.get("title") or rec.get("jobTitle") or "").lower())).strip()
+                r_comp = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(rec.get("companyName") or rec.get("company") or "").lower())).strip()
+                r_date = str(rec.get("applyDate") or rec.get("appliedDate") or rec.get("date") or "").lower()
+                r_status = str(rec.get("status") or rec.get("applyStatus") or "").lower()
+                if any(neg in r_status for neg in ("not applied", "failed", "rejected", "expired", "withdrawn", "saved")):
+                    continue
+                if r_status and not any(pos in r_status for pos in ("applied", "application sent", "submitted")):
+                    continue
+                if r_title == target_title and target_comp in r_comp and any(tok in r_date for tok in today_tokens):
+                    settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                    shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_hist_{timestamp}.png"
+                    try:
+                        await page.screenshot(path=str(shot))
+                        return True, str(shot), "myapply_history_api"
+                    except Exception:
+                        return True, None, "myapply_history_api"
+
+            eval_fn = getattr(page, "evaluate", None)
+            if callable(eval_fn):
+                dom_match = await eval_fn(
+                    """({ jid, titleNorm, compNorm, todayTokens }) => {
+                        const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                        const jidRe = new RegExp('(^|\\\\D)' + jid.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '(\\\\D|$)');
+                        const cards = Array.from(document.querySelectorAll('[class*="tuple"], [class*="card"], [data-job-id], li, article'));
+                        for (const card of cards) {
+                            const attrs = [
+                                card.getAttribute('data-job-id') || '',
+                                card.getAttribute('data-id') || '',
+                                ...Array.from(card.querySelectorAll('a[href]')).map(a => a.getAttribute('href') || '')
+                            ].join(' ');
+                            if (!jidRe.test(attrs)) continue;
+                            const txt = (card.innerText || '');
+                            const nTxt = norm(txt);
+                            if (!nTxt.includes(titleNorm) || !nTxt.includes(compNorm)) continue;
+                            const low = txt.toLowerCase();
+                            if (['not applied', 'apply now', 'failed', 'expired', 'closed'].some(n => low.includes(n))) continue;
+                            if (!['application sent', 'applied', 'submitted'].some(p => low.includes(p))) continue;
+                            if (todayTokens.some(t => low.includes(t))) return true;
+                        }
+                        return false;
+                    }""",
+                    {"jid": target_jid, "titleNorm": target_title, "compNorm": target_comp, "todayTokens": list(today_tokens)},
+                )
+                if dom_match:
+                    settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                    shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_hist_{timestamp}.png"
+                    try:
+                        await page.screenshot(path=str(shot))
+                        return True, str(shot), "myapply_history_dom"
+                    except Exception:
+                        return True, None, "myapply_history_dom"
+        except Exception:
+            pass
+        finally:
+            try:
+                rem_fn = getattr(page, "remove_listener", None)
+                if callable(rem_fn):
+                    rem_fn("response", _on_response)
+            except Exception:
+                pass
+        return False, None, "unconfirmed"
+
     async def _execute_path_2_questionnaire(
         self,
         page: Page,
@@ -1087,18 +1301,7 @@ class NaukriAutoApplyEngine:
         submitted_in_drawer = False
         last_prompt = None
         unchanged_prompt_count = 0
-
-        # Find active modal or drawer container
-        modal_container = None
-        for sel in [".chatbot-container", ".chatbot_Drawer", "form#chatbot-form", "div[class*='chatbot']", ".apply-dialog", ".qna-container"]:
-            try:
-                cand = await page.query_selector(sel)
-                if cand and await cand.is_visible():
-                    modal_container = cand
-                    break
-            except Exception:
-                pass
-        scope = modal_container or page
+        saw_drawer_initially = (await self._resolve_active_drawer(page)) is not None
 
         max_steps = 15
         for step in range(max_steps):
@@ -1126,8 +1329,96 @@ class NaukriAutoApplyEngine:
                 logger.info("DRY-RUN MODE: Form questionnaire populated. Final submission skipped.")
                 break
 
-            # Find active question prompt text inside modal scope
-            q_text = await self._get_current_question_text(scope)
+            # Resolve fresh active drawer per step (never reuse stale ElementHandles across rerender/navigation)
+            modal_container = await self._resolve_active_drawer(page)
+            if step > 0 and saw_drawer_initially and modal_container is None:
+                if submitted_in_drawer and not dry_run:
+                    fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
+                        page, job_info=job_info, timestamp=timestamp, pre_apply_verified=True
+                    )
+                    if fb_ok:
+                        logger.info(f"Questionnaire submission verified via fallback ({fb_src}).")
+                        return {
+                            "path": "path_2_in_app_questionnaire",
+                            "status": "applied",
+                            "attempt_state": ATTEMPT_CONFIRMED,
+                            "clicked_apply": True,
+                            "message": f"Successfully completed {len(answered_questions)} screening questions (verified via {fb_src}).",
+                            "questions_answered": answered_questions,
+                            "proof_screenshot": fb_shot,
+                            "dry_run": dry_run,
+                        }
+                diag_shot = await self._capture_path2_diagnostic(
+                    page, page, reason="drawer_removed_or_navigated", timestamp=timestamp, step=step, q_text=last_prompt or ""
+                )
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "Questionnaire drawer disappeared after submit without confirmation.",
+                    "questions_answered": answered_questions,
+                    "proof_screenshot": diag_shot,
+                    "dry_run": dry_run,
+                }
+            scope = modal_container or page
+
+            # Find active question prompt text inside modal scope (never treat context loss as 'Screening Question')
+            try:
+                q_text = await self._get_current_question_text(scope)
+            except Exception as exc:
+                if self._is_context_loss_error(exc):
+                    if await self._check_easy_apply_success(page, job_info=job_info):
+                        break
+                    if submitted_in_drawer and not dry_run:
+                        fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
+                            page, job_info=job_info, timestamp=timestamp, pre_apply_verified=True
+                        )
+                        if fb_ok:
+                            return {
+                                "path": "path_2_in_app_questionnaire",
+                                "status": "applied",
+                                "attempt_state": ATTEMPT_CONFIRMED,
+                                "clicked_apply": True,
+                                "message": f"Successfully completed {len(answered_questions)} screening questions (verified via {fb_src}).",
+                                "questions_answered": answered_questions,
+                                "proof_screenshot": fb_shot,
+                                "dry_run": dry_run,
+                            }
+                    diag_shot = await self._capture_path2_diagnostic(
+                        page, page, reason="context_destroyed", timestamp=timestamp, step=step, q_text=last_prompt or ""
+                    )
+                    return {
+                        "path": "path_2_in_app_questionnaire",
+                        "status": "uncertain" if submitted_in_drawer else "failed",
+                        "uncertain": bool(submitted_in_drawer),
+                        "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                        "clicked_apply": submitted_in_drawer,
+                        "message": "Questionnaire context destroyed before confirmation.",
+                        "questions_answered": answered_questions,
+                        "proof_screenshot": diag_shot,
+                        "dry_run": dry_run,
+                    }
+                raise
+
+            if q_text == "":
+                if await self._check_easy_apply_success(page, job_info=job_info):
+                    break
+                diag_shot = await self._capture_path2_diagnostic(
+                    page, page, reason="empty_prompt_context_lost", timestamp=timestamp, step=step, q_text=last_prompt or ""
+                )
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "Questionnaire drawer lost context or had no active question.",
+                    "questions_answered": answered_questions,
+                    "proof_screenshot": diag_shot,
+                    "dry_run": dry_run,
+                }
             if q_text == last_prompt:
                 unchanged_prompt_count += 1
                 if unchanged_prompt_count >= 2:
@@ -1554,7 +1845,9 @@ class NaukriAutoApplyEngine:
                         txt = (await el.inner_text()).strip()
                         if txt and len(txt) > 3 and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save"]):
                             return txt
-            except Exception:
+            except Exception as exc:
+                if self._is_context_loss_error(exc):
+                    return ""
                 pass
 
         # Fallback to general label only if not an option label
@@ -1565,7 +1858,9 @@ class NaukriAutoApplyEngine:
                     txt = (await el.inner_text()).strip()
                     if txt and len(txt) > 5 and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save", "skip"]):
                         return txt
-        except Exception:
+        except Exception as exc:
+            if self._is_context_loss_error(exc):
+                return ""
             pass
 
         return "Screening Question"

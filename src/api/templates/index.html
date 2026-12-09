@@ -3675,7 +3675,8 @@
 
                 list.dataset.renderedSignature = signature;
                 list.innerHTML = questions.map(q => {
-                    const choicesHtml = (q.choices && q.choices.length > 0)
+                    const isNeedsReview = q.status === 'needs_review';
+                    const choicesHtml = (!isNeedsReview && q.choices && q.choices.length > 0)
                         ? `<div class="flex flex-wrap gap-1.5 pt-1">
                             ${q.choices.map(c => `
                                 <button type="button" onclick="setAnswerValue('${q.job_id}', '${c.replace(/'/g, "\\'")}')" class="px-2.5 py-1 rounded-lg bg-amber-900/40 hover:bg-amber-800/60 border border-amber-600/40 text-amber-200 text-xs transition">
@@ -3692,21 +3693,15 @@
                            </a>`
                         : '';
 
-                    return `
-                        <div class="p-3.5 rounded-xl bg-slate-900/95 border border-amber-500/40 space-y-2 text-xs">
-                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                                <div class="font-semibold text-slate-100">${q.title} @ <span class="text-cyan-400">${q.company}</span></div>
-                                <div class="flex items-center space-x-3">
-                                    ${screenshotHtml}
-                                    <span class="text-[10px] text-amber-400 font-mono">Job ID: ${q.job_id}</span>
-                                </div>
-                            </div>
-                            <div class="p-2.5 rounded bg-slate-950 border border-slate-800 space-y-1">
-                                <span class="text-[10px] text-slate-400 uppercase font-mono block">Question Asked by Employer:</span>
-                                <div class="font-medium text-amber-300 text-xs">${q.question}</div>
-                                ${choicesHtml}
-                            </div>
-                            <div class="flex items-center gap-2 pt-1">
+                    const actionControls = isNeedsReview
+                        ? `<div class="flex items-center justify-between gap-2 pt-1">
+                                <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">Needs Review (Non-Retryable)</span>
+                                <button onclick="dismissPendingQuestion('${q.job_id}')" title="Dismiss after verifying on portal" class="px-3 py-2 bg-slate-800 hover:bg-rose-600/80 text-slate-300 hover:text-white border border-slate-700 rounded-lg font-semibold text-xs transition flex items-center space-x-1 whitespace-nowrap">
+                                    <i class="fa-solid fa-xmark"></i>
+                                    <span>Dismiss</span>
+                                </button>
+                           </div>`
+                        : `<div class="flex items-center gap-2 pt-1">
                                 <input type="text" id="answer-input-${q.job_id}" placeholder="Type or select answer above..." class="flex-1 bg-slate-950 border border-slate-700 rounded-lg p-2 font-mono text-xs text-slate-200 focus:outline-none focus:border-amber-500">
                                 <button onclick="resolvePendingQuestion('${q.job_id}', '${q.question.replace(/'/g, "\\'")}')" class="px-4 py-2 bg-gradient-to-r from-amber-600 to-emerald-600 hover:from-amber-500 hover:to-emerald-500 text-white rounded-lg font-semibold text-xs transition flex items-center space-x-1.5 shadow-md shadow-amber-600/20 whitespace-nowrap">
                                     <i class="fa-solid fa-paper-plane"></i>
@@ -3716,7 +3711,23 @@
                                     <i class="fa-solid fa-xmark"></i>
                                     <span>Skip</span>
                                 </button>
+                           </div>`;
+
+                    return `
+                        <div class="p-3.5 rounded-xl bg-slate-900/95 border ${isNeedsReview ? 'border-rose-500/40' : 'border-amber-500/40'} space-y-2 text-xs">
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                                <div class="font-semibold text-slate-100">${q.title} @ <span class="text-cyan-400">${q.company}</span></div>
+                                <div class="flex items-center space-x-3">
+                                    ${screenshotHtml}
+                                    <span class="text-[10px] ${isNeedsReview ? 'text-rose-400' : 'text-amber-400'} font-mono">Job ID: ${q.job_id}</span>
+                                </div>
                             </div>
+                            <div class="p-2.5 rounded bg-slate-950 border border-slate-800 space-y-1">
+                                <span class="text-[10px] text-slate-400 uppercase font-mono block">Question Asked by Employer:</span>
+                                <div class="font-medium text-amber-300 text-xs">${q.question}</div>
+                                ${choicesHtml}
+                            </div>
+                            ${actionControls}
                         </div>
                     `;
                 }).join('');
@@ -3770,11 +3781,13 @@
                     const isUncertain = Boolean(data.application_result?.uncertain) || appStatus === 'uncertain';
                     const appMsg = data.application_result?.message || 'Completed';
                     if (isUncertain) {
-                        alert(`⚠️ Answer saved to Profile Repository, but submission could not be verified.\nResult: ${appMsg}`);
+                        alert(`⚠️ Answer saved, but submission could not be verified (marked Needs Review).\nResult: ${appMsg}`);
                     } else if (appStatus === 'failed' || appStatus === 'error') {
-                        alert(`⚠️ Answer saved to Profile Repository, but re-apply did not submit.\nResult: ${appMsg}`);
+                        alert(`⚠️ Answer saved, but re-apply did not submit.\nResult: ${appMsg}`);
+                    } else if (appStatus === 'applied') {
+                        alert(`✅ Answer saved! Application confirmed.\nResult: ${appMsg}`);
                     } else {
-                        alert(`✅ Answer saved to Profile Repository! Re-applied to job.\nResult: ${appMsg}`);
+                        alert(`Answer saved. Re-apply status: ${appStatus || 'unknown'}\nResult: ${appMsg}`);
                     }
                     await loadPendingQuestions();
                     await loadAppliedJobsHistory();

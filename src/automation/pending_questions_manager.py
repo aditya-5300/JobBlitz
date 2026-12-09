@@ -162,6 +162,11 @@ class PendingQuestionsManager:
 
         pending = self.load_pending()
         job_info = pending.get(job_id, {})
+        if str(job_info.get("status") or "").lower() == "needs_review":
+            return {
+                "status": "uncertain",
+                "message": "This job is marked Needs Review after an unconfirmed submission and cannot be retried automatically.",
+            }
         job_url = job_info.get("url")
         job_location = job_info.get("location", "Pune, India")
 
@@ -188,6 +193,7 @@ class PendingQuestionsManager:
             load_portal_quota_state,
             mark_portal_quota_notified,
             set_portal_quota_blocked,
+            upsert_pending_question,
         )
         from src.core.user_context import user_id as _user_id
         uid = _user_id()
@@ -266,7 +272,10 @@ class PendingQuestionsManager:
                     error_message="Re-apply cancelled mid-flight; status uncertain until reconciled.",
                     dry_run=dry_run,
                     applied_at=datetime.now().isoformat(),
+                    path="interrupted",
+                    attempt_state=ATTEMPT_SUBMITTED_UNCONFIRMED,
                 )
+                upsert_pending_question(uid, job_id, {**job_info, "job_id": job_id, "status": "needs_review"})
                 raise
             except Exception as exc:
                 if (is_shutting_down() or "cannot schedule new futures after shutdown" in str(exc).lower()) and (not dry_run):
@@ -278,7 +287,10 @@ class PendingQuestionsManager:
                         error_message=f"Re-apply interrupted during shutdown: {exc}",
                         dry_run=dry_run,
                         applied_at=datetime.now().isoformat(),
+                        path="interrupted",
+                        attempt_state=ATTEMPT_SUBMITTED_UNCONFIRMED,
                     )
+                    upsert_pending_question(uid, job_id, {**job_info, "job_id": job_id, "status": "needs_review"})
                     return {"status": "uncertain", "uncertain": True, "message": str(exc)}
                 complete_job_lease(uid, claim["queue_id"], worker_id, "failed", error_message=str(exc))
                 raise
@@ -352,6 +364,8 @@ class PendingQuestionsManager:
                 dry_run=dry_run,
                 applied_at=entry["applied_at"],
                 proof_screenshot=entry.get("proof_screenshot"),
+                path=entry.get("path"),
+                attempt_state=attempt_state,
             )
             scraper._record_ledger_entry(job_id, entry)
 
@@ -364,6 +378,26 @@ class PendingQuestionsManager:
             )
             if (not is_uncertain and final_status in ["applied", "applied_successfully", "dry_run_verified"]) or no_longer_actionable:
                 self.remove_pending(job_id)
+            elif is_uncertain:
+                upsert_pending_question(
+                    uid,
+                    job_id,
+                    {
+                        **job_info,
+                        "job_id": job_id,
+                        "status": "needs_review",
+                        "attempt_state": attempt_state,
+                        "proof_screenshot": entry.get("proof_screenshot") or job_info.get("proof_screenshot"),
+                    },
+                )
+                self._sync_mirror_from_sqlite(uid)
+                return {
+                    "status": "uncertain",
+                    "job_id": job_id,
+                    "answer_saved": answer,
+                    "application_result": app_res,
+                    "message": err_msg or entry.get("message") or "Submission status unverified; marked Needs Review.",
+                }
 
             return {
                 "status": "resolved_and_applied",
