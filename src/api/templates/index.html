@@ -3599,9 +3599,13 @@
 
         // --- UNANSWERED SCREENING QUESTIONS ACTION CENTER ---
         async function loadPendingQuestions() {
+            const reqSeq = (window.__pendingQuestionsSeq = (window.__pendingQuestionsSeq || 0) + 1);
             try {
                 const res = await fetch('/api/naukri/pending-questions');
+                if (!res.ok) return;
                 const data = await res.json();
+                if (reqSeq !== window.__pendingQuestionsSeq) return;
+                if (!data || !Array.isArray(data.questions)) return;
                 const card = document.getElementById('pending-questions-card');
                 const badge = document.getElementById('pending-questions-badge');
                 const icon = document.getElementById('pending-questions-icon');
@@ -3656,10 +3660,10 @@
                     badge.className = "px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30";
                     badge.innerText = `${questions.length} Action Required`;
                 }
-                if (subtitle) subtitle.innerText = "Provide answers below. They will be saved to your profile and the applications will be immediately completed.";
+                if (subtitle) subtitle.innerText = "Provide answers below to retry paused jobs, or review & dismiss unconfirmed submissions.";
 
-                const signature = JSON.stringify(questions.map(q => [q.job_id, q.question, q.choices || []]));
-                if (list.dataset.renderedSignature === signature && list.querySelector('input[id^="answer-input-"]')) {
+                const signature = JSON.stringify(questions.map(q => [q.job_id, q.status || 'pending_candidate_answer', q.question, q.choices || [], q.proof_screenshot_url || '', q.title || '', q.company || '']));
+                if (list.dataset.renderedSignature === signature) {
                     return;
                 }
 
@@ -3798,8 +3802,12 @@
                     await loadAppliedJobsHistory();
                 } else if (data.status === 'busy_job' || data.status === 'uncertain') {
                     alert(data.message);
+                    await loadPendingQuestions();
+                    await loadAppliedJobsHistory();
+                    await loadCandidateProfile();
                 } else {
                     alert(`Error: ${data.message}`);
+                    await loadPendingQuestions();
                 }
             } catch (err) {
                 alert(`Network error resolving question: ${err}`);

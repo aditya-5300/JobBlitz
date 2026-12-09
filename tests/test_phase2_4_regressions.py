@@ -3309,6 +3309,358 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                 self.assertFalse(res["is_known"], f"Substring/unlisted city '{bad_city}' unexpectedly matched")
                 self.assertEqual(res["answer"], "")
 
+    def test_62_phase244_10_real_browser_applyapi_v5_v3_and_recruiter_alias(self):
+        from datetime import datetime, timedelta, timezone
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                ist = timezone(timedelta(hours=5, minutes=30))
+                now_ist = datetime.now(ist)
+                dt_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+                jd_url = "https://www.naukri.com/job-listings-dot-net-developer-meera-hr-verticals-pune-2-to-4-years-251126034129"
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+
+                    async def _route(route):
+                        url = route.request.url
+                        if "job-listings-dot-net-developer-meera-hr-verticals" in url:
+                            html = """
+                            <html><body>
+                              <div class="jd-header">
+                                <h1 class="jd-header-title">Dot Net Developer</h1>
+                                <div class="styles_jhc__comp__123">MNC Group</div>
+                                <div>Posted by Meera Hr Verticals</div>
+                              </div>
+                              <button>Apply</button>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        elif "applyapi/v5/history" in url:
+                            payload = {
+                                "pageSize": 10,
+                                "pageNumber": 1,
+                                "applyDetails": [
+                                    {
+                                        "jobId": "251126034129",
+                                        "jobTitle": "Dot Net Developer",
+                                        "company": "Meera Hr Verticals",
+                                        "jobActivityDate": "2026/11/26",
+                                    }
+                                ],
+                            }
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+                        elif "applyapi/v3/history-description" in url:
+                            payload = {
+                                "jobDetails": {"jobId": "251126034129"},
+                                "status": [
+                                    {"statusId": 1, "statusValue": "Applied", "dateTime": dt_str},
+                                    {"statusId": 2, "statusValue": "Application Sent", "dateTime": dt_str},
+                                ],
+                            }
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+                        elif "myapply/historypage" in url:
+                            # ID-less DOM card (no data-job-id or href) triggers v5 + v3 XHR calls
+                            html = """
+                            <html><body>
+                              <div class="history-card"><span>Dot Net Developer</span><span>Meera Hr Verticals</span><span>Application sent today</span></div>
+                              <script>
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10&days=90&filterInfo=2&pageNumber=1');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129&applyType=normal');
+                              </script>
+                            </body></html>
+                            """
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+                    await pg.goto(jd_url)
+                    posted_by = await eng._extract_jd_posted_by(pg)
+                    self.assertEqual(posted_by, "Meera Hr Verticals")
+
+                    job_info = {
+                        "job_id": "251126034129",
+                        "title": "Dot Net Developer",
+                        "company": "MNC Group",
+                        "posted_by": posted_by,
+                        "url": jd_url,
+                        "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                    }
+                    ok, _shot, src = await eng._verify_submission_fallback(
+                        pg, job_info=job_info, timestamp="t62", pre_apply_verified=True
+                    )
+                    self.assertTrue(ok)
+                    self.assertEqual(src, "myapply_history_api")
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_63_phase244_10_fallback_rejects_stale_timestamp_wrong_id_and_malformed_schema(self):
+        from datetime import datetime, timedelta, timezone
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                ist = timezone(timedelta(hours=5, minutes=30))
+                stale_dt = (datetime.now(ist) - timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S")
+                fresh_dt = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S")
+                jd_url = "https://www.naukri.com/job-listings-dot-net-developer-meera-hr-verticals-pune-2-to-4-years-251126034129"
+                job_info = {
+                    "job_id": "251126034129",
+                    "title": "Dot Net Developer",
+                    "company": "MNC Group",
+                    "posted_by": "Meera Hr Verticals",
+                    "url": jd_url,
+                    "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                }
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+                    scenario = {"mode": "stale_ts"}
+
+                    async def _route(route):
+                        url = route.request.url
+                        m = scenario["mode"]
+                        if "job-listings-" in url:
+                            await route.fulfill(status=200, content_type="text/html", body="<html><body><button>Apply</button></body></html>")
+                        elif "applyapi/v5/history" in url:
+                            if m == "malformed":
+                                await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": "bad_schema"}))
+                                return
+                            comp = "Unrelated Staffing" if m == "bad_alias" else "Meera Hr Verticals"
+                            jid = "999999999999" if m == "wrong_id" else "251126034129"
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": [{"jobId": jid, "jobTitle": "Dot Net Developer", "company": comp}]}))
+                        elif "applyapi/v3/history-description" in url:
+                            dt_use = stale_dt if m == "stale_ts" else fresh_dt
+                            jid = "999999999999" if m == "wrong_id" else "251126034129"
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobDetails": {"jobId": jid}, "status": [{"statusValue": "Applied", "dateTime": dt_use}]}))
+                        elif "myapply/historypage" in url:
+                            html = """<html><body><script>
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
+                            </script></body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+                    for mode in ("stale_ts", "wrong_id", "malformed", "bad_alias"):
+                        scenario["mode"] = mode
+                        ok, _shot, reason = await eng._verify_submission_fallback(
+                            pg, job_info=job_info, timestamp=f"t63_{mode}", pre_apply_verified=True
+                        )
+                        self.assertFalse(ok, f"Fallback unexpectedly succeeded for {mode}")
+                        if mode == "malformed":
+                            self.assertEqual(reason, "malformed_history_schema")
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_64_phase244_10_ui_pending_to_http409_needs_review_and_polling_race(self):
+        from playwright.async_api import async_playwright
+
+        async def _ui():
+            index_path = Path(r"D:\JobBlitz\src\api\templates\index.html")
+            state = {"status": "pending_candidate_answer"}
+            q_base = {
+                "job_id": "251126034129",
+                "title": "Dot Net Developer",
+                "company": "MNC Group",
+                "question": "Any PF Deduction in your current organisation?",
+                "choices": [],
+                "proof_screenshot_url": "/logs/diag.png",
+            }
+
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+                pg.on("dialog", lambda d: asyncio.create_task(d.accept()))
+
+                async def _route(route):
+                    url = route.request.url
+                    if url.endswith("/api/naukri/pending-questions"):
+                        item = {**q_base, "status": state["status"]}
+                        await route.fulfill(status=200, content_type="application/json", body=json.dumps({"questions": [item]}))
+                    elif url.endswith("/api/naukri/resolve-question"):
+                        state["status"] = "needs_review"
+                        await route.fulfill(
+                            status=409,
+                            content_type="application/json",
+                            body=json.dumps({"status": "uncertain", "message": "Marked Needs Review."}),
+                        )
+                    elif url.startswith("http://127.0.0.1:8000/api/"):
+                        await route.fulfill(status=200, content_type="application/json", body="{}")
+                    elif url == "http://127.0.0.1:8000/":
+                        await route.fulfill(status=200, content_type="text/html", body=index_path.read_text(encoding="utf-8"))
+                    else:
+                        await route.abort()
+
+                await pg.route("**/*", _route)
+                await pg.goto("http://127.0.0.1:8000/")
+                await pg.evaluate("loadPendingQuestions()")
+                await pg.wait_for_selector("#answer-input-251126034129")
+
+                # Trigger Save & Re-Apply Now -> HTTP 409 -> immediate UI transition to Needs Review
+                await pg.fill("#answer-input-251126034129", "No PF")
+                await pg.click("button:has-text('Save & Re-Apply Now')")
+                await pg.wait_for_timeout(250)
+
+                txt = await pg.locator("#pending-questions-list").inner_text()
+                self.assertIn("Needs Review (Non-Retryable)", txt)
+                self.assertNotIn("Save & Re-Apply Now", txt)
+                self.assertIn("Dismiss", txt)
+                await b.close()
+
+        asyncio.run(_ui())
+
+    def test_65_phase244_10_adversarial_future_ts_polling_race_and_refresh_error(self):
+        from datetime import datetime, timedelta, timezone
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.profile_repository import ProfileRepository
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                ist = timezone(timedelta(hours=5, minutes=30))
+                future_dt = (datetime.now(ist) + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+                fresh_dt = datetime.now(ist).strftime("%Y-%m-%d %H:%M:%S")
+                jd_url = "https://www.naukri.com/job-listings-dot-net-developer-meera-hr-verticals-pune-2-to-4-years-251126034129"
+                job_info = {
+                    "job_id": "251126034129",
+                    "title": "Dot Net Developer",
+                    "company": "MNC Group",
+                    "posted_by": "Meera Hr Verticals",
+                    "url": jd_url,
+                    "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                }
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+                    scenario = {"mode": "future_ts"}
+
+                    async def _route(route):
+                        url = route.request.url
+                        m = scenario["mode"]
+                        if "job-listings-" in url:
+                            html = """<html><body>
+                                <div class="jd-header"><div>Posted by Avasyn IT Solution</div></div>
+                                <div class="sidebar"><div>Posted by Sidebar Corp</div></div>
+                                <button>Apply</button>
+                            </body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        elif "applyapi/v5/history" in url:
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": [{"jobId": "251126034129", "jobTitle": "Dot Net Developer", "company": "Meera Hr Verticals"}]}))
+                        elif "applyapi/v3/history-description" in url:
+                            if m == "future_ts":
+                                body = {"jobDetails": {"jobId": "251126034129"}, "status": [{"statusValue": "Applied", "dateTime": future_dt}]}
+                            elif m == "conflicting_status":
+                                body = {"jobDetails": {"jobId": "251126034129"}, "status": [{"statusValue": "Applied", "dateTime": fresh_dt}, {"statusValue": "Rejected", "dateTime": fresh_dt}]}
+                            else:  # mismatched_q_vs_det_id
+                                body = {"jobDetails": {"jobId": "999999999999"}, "status": [{"statusValue": "Applied", "dateTime": fresh_dt}]}
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+                        elif "myapply/historypage" in url:
+                            html = """<html><body><script>
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
+                            </script></body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+
+                    # 1. Verify posted_by extraction & blacklist protection (not sidebar)
+                    await pg.goto(jd_url)
+                    pb = await eng._extract_jd_posted_by(pg)
+                    self.assertEqual(pb, "Avasyn IT Solution")
+                    self.assertTrue(ProfileRepository.is_company_excluded(pb, ["Avasyn IT Solution"]))
+
+                    # 2. Reject future timestamp, conflicting statuses, and query/body jobId mismatch
+                    for mode in ("future_ts", "conflicting_status", "mismatched_q_vs_det_id"):
+                        scenario["mode"] = mode
+                        ok, _shot, _reason = await eng._verify_submission_fallback(
+                            pg, job_info=job_info, timestamp=f"t65_{mode}", pre_apply_verified=True
+                        )
+                        self.assertFalse(ok, f"Fallback unexpectedly succeeded for {mode}")
+
+                    # 3. UI out-of-order polling race + HTTP 500 refresh error must preserve Needs Review
+                    pg2 = await ctx.new_page()
+                    index_path = Path(r"D:\JobBlitz\src\api\templates\index.html")
+                    ui_mode = {"mode": "init", "race_seq": 0}
+                    q_base = {
+                        "job_id": "251126034129",
+                        "title": "Dot Net Developer",
+                        "company": "MNC Group",
+                        "question": "Any PF Deduction in your current organisation?",
+                        "choices": [],
+                        "proof_screenshot_url": "/logs/diag.png",
+                    }
+
+                    async def _ui_route(route):
+                        url = route.request.url
+                        if url.endswith("/api/naukri/pending-questions"):
+                            if ui_mode["mode"] == "init":
+                                await route.fulfill(status=200, content_type="application/json", body=json.dumps({"questions": [{**q_base, "status": "pending_candidate_answer"}]}))
+                            elif ui_mode["mode"] == "race":
+                                ui_mode["race_seq"] += 1
+                                if ui_mode["race_seq"] == 1:
+                                    # Stale slow response arriving AFTER call 2
+                                    await asyncio.sleep(0.35)
+                                    await route.fulfill(status=200, content_type="application/json", body=json.dumps({"questions": [{**q_base, "status": "pending_candidate_answer"}]}))
+                                else:
+                                    await route.fulfill(status=200, content_type="application/json", body=json.dumps({"questions": [{**q_base, "status": "needs_review"}]}))
+                            else:
+                                await route.fulfill(status=500, content_type="application/json", body=json.dumps({"detail": "Transient DB error"}))
+                        elif url.startswith("http://127.0.0.1:8000/api/"):
+                            await route.fulfill(status=200, content_type="application/json", body="{}")
+                        elif url == "http://127.0.0.1:8000/":
+                            await route.fulfill(status=200, content_type="text/html", body=index_path.read_text(encoding="utf-8"))
+                        else:
+                            await route.abort()
+
+                    await pg2.route("**/*", _ui_route)
+                    await pg2.goto("http://127.0.0.1:8000/")
+                    await pg2.wait_for_selector("#answer-input-251126034129")
+
+                    ui_mode["mode"] = "race"
+                    await pg2.evaluate("loadPendingQuestions(); setTimeout(() => loadPendingQuestions(), 30);")
+                    await pg2.wait_for_timeout(550)
+                    txt_race = await pg2.locator("#pending-questions-list").inner_text()
+                    self.assertIn("Needs Review (Non-Retryable)", txt_race)
+                    self.assertNotIn("Save & Re-Apply Now", txt_race)
+
+                    # HTTP 500 refresh failure must NOT wipe existing Needs Review card
+                    ui_mode["mode"] = "error500"
+                    await pg2.evaluate("loadPendingQuestions()")
+                    await pg2.wait_for_timeout(150)
+                    txt_err = await pg2.locator("#pending-questions-list").inner_text()
+                    self.assertIn("Needs Review (Non-Retryable)", txt_err)
+                    await b.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

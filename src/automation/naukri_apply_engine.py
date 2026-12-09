@@ -2,9 +2,10 @@ from config.service_urls import service_url
 import os
 import asyncio
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Page, BrowserContext
 
 from config.settings import settings
@@ -253,7 +254,7 @@ class NaukriAutoApplyEngine:
                 result["message"] = "Naukri daily application quota has expired (not submitted)."
                 return result
 
-            # Extract company name scoped to JD header (avoid sidebar/similar-job promo cards & hidden/rating nodes)
+            # Extract company name & verified recruiter/posted_by alias scoped to JD header
             comp_name, comp_state = await self._extract_jd_company_name(page)
             if comp_state == "ambiguous":
                 logger.warning("[NAUKRI-COMPANY] Conflicting/ambiguous company metadata in JD header; aborting pre-submission.")
@@ -265,6 +266,7 @@ class NaukriAutoApplyEngine:
                 result["message"] = "Conflicting company metadata detected in JD header; aborting safely."
                 return result
 
+            posted_by_name = await self._extract_jd_posted_by(page)
             passed_company = str(passed_job_info.get("company") or "").strip()
             generic_names = {"", "Enterprise AI", "Target Company", "Target Employer"}
             resolved_company = passed_company if passed_company not in generic_names else (comp_name or "Target Company")
@@ -279,7 +281,7 @@ class NaukriAutoApplyEngine:
                     result["clicked_apply"] = False
                     result["message"] = "Company name missing on target page while exclusion blacklist is active."
                     return result
-                for check_comp in {c for c in (comp_name, resolved_company) if c and c not in generic_names}:
+                for check_comp in {c for c in (comp_name, resolved_company, posted_by_name) if c and c not in generic_names}:
                     if ProfileRepository.is_company_excluded(check_comp, excluded_companies):
                         logger.warning(
                             f"[EXCLUDED] Aborting application: Company '{check_comp}' is in exclusion blacklist."
@@ -369,8 +371,10 @@ class NaukriAutoApplyEngine:
                 "job_id": job_id,
                 "title": job_title,
                 "company": resolved_company,
+                "posted_by": posted_by_name,
                 "url": job_url,
                 "location": location or passed_job_info.get("location", ""),
+                "attempt_started_at": datetime.now(timezone.utc).isoformat(),
             }
 
             # 2. Check if this is an external redirect directly or via button
@@ -1127,6 +1131,62 @@ class NaukriAutoApplyEngine:
                 pass
         return None
 
+    async def _extract_jd_posted_by(self, page: Page) -> str:
+        """Extract verified 'Posted by <Recruiter>' alias strictly from the JD header."""
+        try:
+            eval_fn = getattr(page, "evaluate", None)
+            if not callable(eval_fn):
+                return ""
+            raw = await eval_fn(
+                """() => {
+                    const roots = Array.from(document.querySelectorAll('.jd-header, [class*="jd-header"], [class*="jhc__"]'));
+                    for (const r of roots) {
+                        if (r.closest('.similar-jobs, .sim-jobs, [class*="similar"], [class*="recommend"], [class*="sidebar"]')) continue;
+                        const txt = (r.innerText || '');
+                        const m = txt.match(/posted\\s+by\\s+([^\\n|·•]+)/i);
+                        if (m && m[1]) return m[1].trim();
+                    }
+                    return '';
+                }"""
+            )
+            cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
+            if cleaned.lower() in ("", "target company", "recruiter", "naukri"):
+                return ""
+            return cleaned
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _parse_naukri_ts_utc(raw: str) -> tuple[Optional[datetime], bool]:
+        """Parse Naukri history timestamp into UTC datetime; returns (dt_utc, has_time)."""
+        val = str(raw or "").strip()
+        if not val:
+            return None, False
+        ist = timezone(timedelta(hours=5, minutes=30))
+        low = val.lower()
+        if "just now" in low or "today" in low:
+            return datetime.now(timezone.utc), False
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                dt = datetime.strptime(val, fmt).replace(tzinfo=ist)
+                return dt.astimezone(timezone.utc), True
+            except ValueError:
+                pass
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=ist)
+            return dt.astimezone(timezone.utc), ("T" in val or ":" in val)
+        except Exception:
+            pass
+        for fmt in ("%d %b '%y", "%d %b %Y", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(val, fmt).replace(tzinfo=ist)
+                return dt.astimezone(timezone.utc), False
+            except ValueError:
+                pass
+        return None, False
+
     async def _verify_submission_fallback(
         self,
         page: Page,
@@ -1134,15 +1194,26 @@ class NaukriAutoApplyEngine:
         job_info: Optional[Dict[str, Any]] = None,
         timestamp: str = "",
         pre_apply_verified: bool = False,
+        attempt_started_at: Optional[datetime] = None,
     ) -> tuple[bool, Optional[str], str]:
         """Bounded read-only JD/history confirmation fallback after possible submission."""
         info = dict(job_info or {})
         target_jid = str(info.get("job_id") or "").strip()
         target_url = str(info.get("url") or "").strip()
-        target_title = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(info.get("title") or "").lower())).strip()
-        target_comp = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(info.get("company") or "").lower())).strip()
+        norm_fn = lambda s: re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(s or "").lower())).strip()
+        target_title = norm_fn(info.get("title"))
+        allowed_comps = {norm_fn(c) for c in (info.get("company"), info.get("posted_by")) if norm_fn(c)}
+
+        start_utc = attempt_started_at
+        if start_utc is None and info.get("attempt_started_at"):
+            start_utc, _ = self._parse_naukri_ts_utc(str(info.get("attempt_started_at")))
+        if start_utc is None:
+            start_utc = datetime.now(timezone.utc) - timedelta(minutes=5)
+        elif start_utc.tzinfo is None:
+            start_utc = start_utc.replace(tzinfo=timezone.utc)
 
         if not pre_apply_verified or not target_jid or not target_url or "naukri.com/job-listings-" not in target_url.lower():
+            logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=unverified_preconditions jid={target_jid}")
             return False, None, "unverified_preconditions"
 
         try:
@@ -1150,14 +1221,18 @@ class NaukriAutoApplyEngine:
             await asyncio.sleep(1.5)
             auth = await self.check_page_authenticated(page)
             if not auth.get("healthy"):
+                logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=auth_lost step=jd jid={target_jid}")
                 return False, None, "auth_lost"
             if await self._detect_daily_quota_limit(page):
+                logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=quota_blocked step=jd jid={target_jid}")
                 return False, None, "quota_blocked"
             landed = (page.url or "").lower()
             land_nums = re.findall(r"\d{6,}", landed)
             if land_nums and target_jid not in land_nums:
+                logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=redirect_mismatch step=jd jid={target_jid}")
                 return False, None, "redirect_mismatch"
             if await self._assess_already_applied(page) == "already_applied":
+                logger.info(f"[NAUKRI-CONFIRM] fallback_confirmed source=jd_already_applied jid={target_jid}")
                 settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                 shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_jd_{timestamp}.png"
                 try:
@@ -1168,32 +1243,80 @@ class NaukriAutoApplyEngine:
         except Exception:
             pass
 
-        if not target_title or not target_comp:
+        if not target_title or not allowed_comps:
+            logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=missing_target_identity jid={target_jid}")
             return False, None, "missing_target_identity"
 
         captured_records: List[Dict[str, Any]] = []
+        desc_events: Dict[str, List[Dict[str, str]]] = {}
+        pending_tasks: List[asyncio.Task] = []
+        schema_errors = 0
+
+        def _is_valid_naukri_api(url_str: str) -> bool:
+            try:
+                parsed = urlparse(url_str or "")
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme != "https" or not (host == "naukri.com" or host.endswith(".naukri.com")):
+                    return False
+                path_low = (parsed.path or "").lower()
+                return any(tok in path_low for tok in ("applyapi/v5/history", "applyapi/v3/history-description", "myapply"))
+            except Exception:
+                return False
 
         def _on_response(resp):
             try:
-                if "myapply" in (resp.url or "").lower() and resp.status == 200:
+                if resp.status == 200 and _is_valid_naukri_api(resp.url or ""):
                     ct = (resp.headers or {}).get("content-type", "").lower()
                     if "json" in ct:
-                        asyncio.create_task(_read_json(resp))
+                        pending_tasks.append(asyncio.create_task(_read_json(resp)))
             except Exception:
                 pass
 
         async def _read_json(resp):
+            nonlocal schema_errors
             try:
                 payload = await resp.json()
+                resp_url = resp.url or ""
+                path_low = urlparse(resp_url).path.lower()
+                if not isinstance(payload, dict) and not isinstance(payload, list):
+                    schema_errors += 1
+                    return
+                if "history-description" in path_low:
+                    if not isinstance(payload, dict):
+                        schema_errors += 1
+                        return
+                    jd_det = payload.get("jobDetails") if isinstance(payload.get("jobDetails"), dict) else {}
+                    q_jid = (parse_qs(urlparse(resp_url).query).get("jobId") or [""])[0].strip()
+                    det_jid = str(jd_det.get("jobId") or jd_det.get("job_id") or "").strip()
+                    if q_jid and det_jid and q_jid != det_jid:
+                        schema_errors += 1
+                        return
+                    rec_jid = det_jid or q_jid
+                    st_list = payload.get("status")
+                    if not rec_jid or not isinstance(st_list, list):
+                        schema_errors += 1
+                        return
+                    entries = [x for x in st_list if isinstance(x, dict)]
+                    if entries:
+                        desc_events.setdefault(rec_jid, []).extend(entries)
+                    return
+
                 if isinstance(payload, dict):
-                    for key in ("jobs", "data", "applies", "jobList", "history"):
-                        val = payload.get(key)
-                        if isinstance(val, list):
-                            captured_records.extend(x for x in val if isinstance(x, dict))
+                    matched_list = False
+                    for key in ("applyDetails", "jobs", "data", "applies", "jobList", "history"):
+                        if key in payload:
+                            val = payload.get(key)
+                            if isinstance(val, list):
+                                captured_records.extend(x for x in val if isinstance(x, dict))
+                                matched_list = True
+                            else:
+                                schema_errors += 1
+                    if not matched_list:
+                        schema_errors += 1
                 elif isinstance(payload, list):
                     captured_records.extend(x for x in payload if isinstance(x, dict))
             except Exception:
-                pass
+                schema_errors += 1
 
         on_fn = getattr(page, "on", None)
         if callable(on_fn):
@@ -1201,10 +1324,21 @@ class NaukriAutoApplyEngine:
         try:
             await page.goto("https://www.naukri.com/myapply/historypage", wait_until="domcontentloaded", timeout=25000)
             await asyncio.sleep(2.0)
+            if pending_tasks:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*list(pending_tasks), return_exceptions=True), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
             auth = await self.check_page_authenticated(page)
             if not auth.get("healthy"):
+                logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=auth_lost step=history jid={target_jid}")
                 return False, None, "auth_lost"
+            if await self._detect_daily_quota_limit(page):
+                logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=quota_blocked step=history jid={target_jid}")
+                return False, None, "quota_blocked"
 
+            now_utc = datetime.now(timezone.utc)
+            ist_today = now_utc.astimezone(timezone(timedelta(hours=5, minutes=30))).date()
             today_tokens = (
                 "today",
                 "just now",
@@ -1217,15 +1351,50 @@ class NaukriAutoApplyEngine:
                 rec_id = str(rec.get("jobId") or rec.get("job_id") or rec.get("id") or "").strip()
                 if rec_id != target_jid:
                     continue
-                r_title = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(rec.get("title") or rec.get("jobTitle") or "").lower())).strip()
-                r_comp = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(rec.get("companyName") or rec.get("company") or "").lower())).strip()
-                r_date = str(rec.get("applyDate") or rec.get("appliedDate") or rec.get("date") or "").lower()
+                r_title = norm_fn(rec.get("title") or rec.get("jobTitle"))
+                r_comp = norm_fn(rec.get("companyName") or rec.get("company"))
+                if r_title != target_title or not r_comp or not any(c == r_comp or c in r_comp or r_comp in c for c in allowed_comps if len(c) >= 2):
+                    continue
+
+                # Check v3/history-description status events first if captured for this exact jobId
+                ev_list = desc_events.get(target_jid, [])
+                if ev_list:
+                    has_neg = any(any(neg in str(e.get("statusValue") or "").lower() for neg in ("not applied", "failed", "rejected", "expired", "withdrawn")) for e in ev_list)
+                    if has_neg:
+                        continue
+                    for ev in ev_list:
+                        st_val = str(ev.get("statusValue") or "").lower()
+                        if not any(pos in st_val for pos in ("applied", "application sent", "submitted")):
+                            continue
+                        ts_utc, has_time = self._parse_naukri_ts_utc(str(ev.get("dateTime") or ev.get("modifiedDate") or ""))
+                        if ts_utc and has_time and (start_utc - timedelta(seconds=120) <= ts_utc <= now_utc + timedelta(minutes=5)):
+                            logger.info(f"[NAUKRI-CONFIRM] fallback_confirmed source=applyapi_history_desc jid={target_jid}")
+                            settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                            shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_hist_{timestamp}.png"
+                            try:
+                                await page.screenshot(path=str(shot))
+                                return True, str(shot), "myapply_history_api"
+                            except Exception:
+                                return True, None, "myapply_history_api"
+                    continue
+
+                # Legacy/single-endpoint history JSON (must NOT rely on jobActivityDate)
                 r_status = str(rec.get("status") or rec.get("applyStatus") or "").lower()
                 if any(neg in r_status for neg in ("not applied", "failed", "rejected", "expired", "withdrawn", "saved")):
                     continue
                 if r_status and not any(pos in r_status for pos in ("applied", "application sent", "submitted")):
                     continue
-                if r_title == target_title and target_comp in r_comp and any(tok in r_date for tok in today_tokens):
+                r_date_raw = str(rec.get("applyDate") or rec.get("appliedDate") or rec.get("dateTime") or rec.get("date") or "").strip()
+                ts_utc, has_time = self._parse_naukri_ts_utc(r_date_raw)
+                ts_ok = False
+                if ts_utc and has_time:
+                    ts_ok = (start_utc - timedelta(seconds=120) <= ts_utc <= now_utc + timedelta(minutes=5))
+                elif ts_utc:
+                    ts_ok = ts_utc.astimezone(timezone(timedelta(hours=5, minutes=30))).date() == ist_today
+                elif any(tok in r_date_raw.lower() for tok in today_tokens):
+                    ts_ok = True
+                if ts_ok:
+                    logger.info(f"[NAUKRI-CONFIRM] fallback_confirmed source=applyapi_history_v5 jid={target_jid}")
                     settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                     shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_hist_{timestamp}.png"
                     try:
@@ -1237,7 +1406,7 @@ class NaukriAutoApplyEngine:
             eval_fn = getattr(page, "evaluate", None)
             if callable(eval_fn):
                 dom_match = await eval_fn(
-                    """({ jid, titleNorm, compNorm, todayTokens }) => {
+                    """({ jid, titleNorm, allowedComps, todayTokens }) => {
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
                         const jidRe = new RegExp('(^|\\\\D)' + jid.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '(\\\\D|$)');
                         const cards = Array.from(document.querySelectorAll('[class*="tuple"], [class*="card"], [data-job-id], li, article'));
@@ -1250,7 +1419,8 @@ class NaukriAutoApplyEngine:
                             if (!jidRe.test(attrs)) continue;
                             const txt = (card.innerText || '');
                             const nTxt = norm(txt);
-                            if (!nTxt.includes(titleNorm) || !nTxt.includes(compNorm)) continue;
+                            if (!nTxt.includes(titleNorm)) continue;
+                            if (!allowedComps.some(c => c.length >= 2 && nTxt.includes(c))) continue;
                             const low = txt.toLowerCase();
                             if (['not applied', 'apply now', 'failed', 'expired', 'closed'].some(n => low.includes(n))) continue;
                             if (!['application sent', 'applied', 'submitted'].some(p => low.includes(p))) continue;
@@ -1258,9 +1428,10 @@ class NaukriAutoApplyEngine:
                         }
                         return false;
                     }""",
-                    {"jid": target_jid, "titleNorm": target_title, "compNorm": target_comp, "todayTokens": list(today_tokens)},
+                    {"jid": target_jid, "titleNorm": target_title, "allowedComps": list(allowed_comps), "todayTokens": list(today_tokens)},
                 )
                 if dom_match:
+                    logger.info(f"[NAUKRI-CONFIRM] fallback_confirmed source=myapply_history_dom jid={target_jid}")
                     settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                     shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_hist_{timestamp}.png"
                     try:
@@ -1271,13 +1442,18 @@ class NaukriAutoApplyEngine:
         except Exception:
             pass
         finally:
+            for t in pending_tasks:
+                if not t.done():
+                    t.cancel()
             try:
                 rem_fn = getattr(page, "remove_listener", None)
                 if callable(rem_fn):
                     rem_fn("response", _on_response)
             except Exception:
                 pass
-        return False, None, "unconfirmed"
+        reason = "malformed_history_schema" if (schema_errors > 0 and not captured_records) else "unconfirmed"
+        logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason={reason} jid={target_jid} records={len(captured_records)} desc_keys={len(desc_events)} schema_errors={schema_errors}")
+        return False, None, reason
 
     async def _execute_path_2_questionnaire(
         self,
@@ -1799,17 +1975,20 @@ class NaukriAutoApplyEngine:
             summary = []
             if callable(eval_fn):
                 summary = await eval_fn(
-                    """sc => Array.from(sc.querySelectorAll('button, input, label, div.sendMsg, [role="button"]'))
-                        .slice(0, 12)
-                        .map(e => ({
-                            tag: e.tagName.toLowerCase(),
-                            type: e.getAttribute('type') || '',
-                            cls: String(e.className || '').slice(0, 48),
-                            ariaDisabled: e.getAttribute('aria-disabled') || '',
-                            disabled: !!e.disabled,
-                            checked: !!e.checked,
-                            text: (e.innerText || '').trim().slice(0, 40)
-                        }))"""
+                    """sc => {
+                        const root = (sc && typeof sc.querySelectorAll === 'function') ? sc : document;
+                        return Array.from(root.querySelectorAll('button, input, label, div.sendMsg, [role="button"]'))
+                            .slice(0, 12)
+                            .map(e => ({
+                                tag: e.tagName.toLowerCase(),
+                                type: e.getAttribute('type') || '',
+                                cls: String(e.className || '').slice(0, 48),
+                                ariaDisabled: e.getAttribute('aria-disabled') || '',
+                                disabled: !!e.disabled,
+                                checked: !!e.checked,
+                                text: (e.innerText || '').trim().slice(0, 40)
+                            }));
+                    }"""
                 )
             logger.info(f"[NAUKRI-DIAG] Path2 {reason} step={step + 1} prompt={q_text[:80]!r} controls={summary}")
         except Exception:
