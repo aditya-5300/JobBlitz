@@ -2570,6 +2570,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertFalse(r_wrong["clicked_apply"])
 
     def test_51_phase244_8_real_browser_manual_apply_ui_rendering(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from config.settings import settings
 
@@ -2661,6 +2662,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_52_phase244_8_real_browser_path2_radio_checkbox_and_disabled_save(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
         from src.automation.submission_state import ATTEMPT_CONFIRMED
@@ -2798,6 +2800,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(ledger["9900000053"]["path"], "path_2_in_app_questionnaire")
 
     def test_54_phase244_8_adversarial_hidden_radio_fieldset_and_unmatched_option(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -2834,6 +2837,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_55_phase244_9_real_browser_drawer_removal_navigation_and_green_confirmation(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
         from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
@@ -2890,23 +2894,27 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
                     async def _route2(route):
                         url = route.request.url
-                        if "myapply/historypage" in url:
-                            today_str = datetime.now().strftime("%d %b %Y")
-                            html = f"""
+                        if "applyapi/v5/history" in url:
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": [{"jobId": "031226015081", "jobTitle": "Software Engineer", "company": "BP"}]}))
+                        elif "applyapi/v3/history-description" in url:
+                            from datetime import datetime, timedelta, timezone
+                            dt_s = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S")
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobDetails": {"jobId": "031226015081"}, "status": [{"statusValue": "Application Sent", "dateTime": dt_s}]}))
+                        elif "myapply/historypage" in url:
+                            html = """
                             <html><body>
-                              <div id="user-nav"><span>Aditya Profile</span></div>
-                              <div class="history-card" data-job-id="031226015081">
-                                <a href="https://www.naukri.com/job-listings-software-engineer-bp-031226015081">Software Engineer</a>
-                                <span class="company">BP</span>
-                                <span class="status">Application Sent</span>
-                                <span class="date">{today_str}</span>
-                              </div>
+                              <script>
+                                window.__INITIAL_STATE__ = { user: { profileId: "acct_bp_123" } };
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=031226015081');
+                              </script>
                             </body></html>
                             """
                             await route.fulfill(status=200, content_type="text/html", body=html)
                         elif "naukri.com/job-listings-bp-031226015081" in url:
                             html = """
                             <html><body>
+                              <script>window.__INITIAL_STATE__ = { user: { profileId: "acct_bp_123" } };</script>
                               <div class="chatbot_DrawerContentWrapper">
                                 <div class="botMsg">Are you willing to relocate?</div>
                                 <label><input type="radio" name="reloc" value="Yes" /> Yes</label>
@@ -2923,8 +2931,9 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
                     await pg2.route("**/*", _route2)
                     await pg2.goto("https://www.naukri.com/job-listings-bp-031226015081")
+                    job_info_b = dict(job_info)
                     with patch.object(eng.profile_repo, "get_answer_details", return_value={"is_known": True, "answer": "Yes"}):
-                        r2 = await eng._execute_path_2_questionnaire(pg2, is_dubai=False, dry_run=False, timestamp="t55b", job_info=job_info)
+                        r2 = await eng._execute_path_2_questionnaire(pg2, is_dubai=False, dry_run=False, timestamp="t55b", job_info=job_info_b)
                     self.assertEqual(r2["status"], "applied")
                     self.assertEqual(r2["attempt_state"], ATTEMPT_CONFIRMED)
                     self.assertTrue(r2["clicked_apply"])
@@ -2963,6 +2972,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_56_phase244_9_fallback_rejects_wrong_id_same_title_stale_and_auth_loss(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -2976,6 +2986,8 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     "job_id": "031226015081",
                     "title": "Software Engineer",
                     "company": "BP",
+                    "account_digest": eng._hash_account_id("acct_bp_56"),
+                    "submission_action_at": datetime.now(timezone.utc).isoformat(),
                     "url": "https://www.naukri.com/job-listings-software-engineer-bp-031226015081",
                 }
                 today_str = datetime.now().strftime("%d %b %Y")
@@ -2990,7 +3002,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     async def _route(route):
                         url = route.request.url
                         if "naukri.com/job-listings-" in url:
-                            await route.fulfill(status=200, content_type="text/html", body="<html><body><button>Apply</button></body></html>")
+                            await route.fulfill(status=200, content_type="text/html", body='<html><body><script>window.__INITIAL_STATE__={user:{profileId:"acct_bp_56"}};</script><button>Apply</button></body></html>')
                         elif "myapply/historypage" in url:
                             m = scenario["mode"]
                             if m == "wrong_id":
@@ -3023,6 +3035,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_57_phase244_9_resolve_and_reapply_lifecycle_and_needs_review_ui(self):
         from unittest.mock import AsyncMock
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.pending_questions_manager import PendingQuestionsManager
         from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
@@ -3162,6 +3175,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
             self.assertEqual(chennai_res["answer"], "")
 
     def test_59_phase244_9_adversarial_confirmation_sidebar_negative_and_wrong_job(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3175,6 +3189,8 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     "job_id": "031226015081",
                     "title": "Software Engineer",
                     "company": "BP",
+                    "account_digest": eng._hash_account_id("acct_bp_56"),
+                    "submission_action_at": datetime.now(timezone.utc).isoformat(),
                     "url": "https://www.naukri.com/job-listings-software-engineer-bp-031226015081",
                 }
                 today_str = datetime.now().strftime("%d %b %Y")
@@ -3311,6 +3327,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_62_phase244_10_real_browser_applyapi_v5_v3_and_recruiter_alias(self):
         from datetime import datetime, timedelta, timezone
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3340,6 +3357,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                                 <div class="styles_jhc__comp__123">MNC Group</div>
                                 <div>Posted by Meera Hr Verticals</div>
                               </div>
+                              <script>window.__INITIAL_STATE__ = { user: { profileId: "acct_meera_123" } };</script>
                               <button>Apply</button>
                             </body></html>
                             """
@@ -3373,6 +3391,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                             <html><body>
                               <div class="history-card"><span>Dot Net Developer</span><span>Meera Hr Verticals</span><span>Application sent today</span></div>
                               <script>
+                                window.__INITIAL_STATE__ = { user: { profileId: "acct_meera_123" } };
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10&days=90&filterInfo=2&pageNumber=1');
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129&applyType=normal');
                               </script>
@@ -3392,8 +3411,9 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                         "title": "Dot Net Developer",
                         "company": "MNC Group",
                         "posted_by": posted_by,
+                        "account_digest": eng._hash_account_id("acct_meera_123"),
                         "url": jd_url,
-                        "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                        "submission_action_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
                     }
                     ok, _shot, src = await eng._verify_submission_fallback(
                         pg, job_info=job_info, timestamp="t62", pre_apply_verified=True
@@ -3406,6 +3426,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_63_phase244_10_fallback_rejects_stale_timestamp_wrong_id_and_malformed_schema(self):
         from datetime import datetime, timedelta, timezone
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3424,8 +3445,9 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     "title": "Dot Net Developer",
                     "company": "MNC Group",
                     "posted_by": "Meera Hr Verticals",
+                    "account_digest": eng._hash_account_id("acct_meera_123"),
                     "url": jd_url,
-                    "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                    "submission_action_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
                 }
 
                 async with async_playwright() as p:
@@ -3438,7 +3460,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                         url = route.request.url
                         m = scenario["mode"]
                         if "job-listings-" in url:
-                            await route.fulfill(status=200, content_type="text/html", body="<html><body><button>Apply</button></body></html>")
+                            await route.fulfill(status=200, content_type="text/html", body='<html><body><script>window.__INITIAL_STATE__={user:{profileId:"acct_meera_123"}};</script><button>Apply</button></body></html>')
                         elif "applyapi/v5/history" in url:
                             if m == "malformed":
                                 await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": "bad_schema"}))
@@ -3452,6 +3474,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                             await route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobDetails": {"jobId": jid}, "status": [{"statusValue": "Applied", "dateTime": dt_use}]}))
                         elif "myapply/historypage" in url:
                             html = """<html><body><script>
+                                window.__INITIAL_STATE__ = { user: { profileId: "acct_meera_123" } };
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
                             </script></body></html>"""
@@ -3473,6 +3496,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_64_phase244_10_ui_pending_to_http409_needs_review_and_polling_race(self):
+        from datetime import timezone
         from playwright.async_api import async_playwright
 
         async def _ui():
@@ -3531,6 +3555,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_65_phase244_10_adversarial_future_ts_polling_race_and_refresh_error(self):
         from datetime import datetime, timedelta, timezone
+        from datetime import timezone
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
         from src.core.profile_repository import ProfileRepository
@@ -3550,8 +3575,9 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     "title": "Dot Net Developer",
                     "company": "MNC Group",
                     "posted_by": "Meera Hr Verticals",
+                    "account_digest": eng._hash_account_id("acct_meera_123"),
                     "url": jd_url,
-                    "attempt_started_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
+                    "submission_action_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),
                 }
 
                 async with async_playwright() as p:
@@ -3565,6 +3591,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                         m = scenario["mode"]
                         if "job-listings-" in url:
                             html = """<html><body>
+                                <script>window.__INITIAL_STATE__={user:{profileId:"acct_meera_123"}};</script>
                                 <div class="jd-header"><div>Posted by Avasyn IT Solution</div></div>
                                 <div class="sidebar"><div>Posted by Sidebar Corp</div></div>
                                 <button>Apply</button>
@@ -3582,6 +3609,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                             await route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
                         elif "myapply/historypage" in url:
                             html = """<html><body><script>
+                                window.__INITIAL_STATE__ = { user: { profileId: "acct_meera_123" } };
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
                                 fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
                             </script></body></html>"""
@@ -3657,6 +3685,156 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     await pg2.wait_for_timeout(150)
                     txt_err = await pg2.locator("#pending-questions-list").inner_text()
                     self.assertIn("Needs Review (Non-Retryable)", txt_err)
+                    await b.close()
+
+        asyncio.run(_run())
+
+    def test_66_phase244_10_1_gate2_blockers_and_ist_rollover(self):
+        from datetime import datetime, timedelta, timezone
+        from datetime import timezone
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                proof_dir = Path(tmp) / "proofs"
+                proof_dir.mkdir(parents=True, exist_ok=True)
+                eng = NaukriAutoApplyEngine(headless=True)
+                eng.proof_dir = proof_dir
+                ist = timezone(timedelta(hours=5, minutes=30))
+                now_utc = datetime.now(timezone.utc)
+                action_utc = now_utc - timedelta(seconds=10)
+                jd_url = "https://www.naukri.com/job-listings-dot-net-developer-meera-hr-verticals-pune-2-to-4-years-251126034129"
+                base_info = {
+                    "job_id": "251126034129",
+                    "title": "Dot Net Developer",
+                    "company": "MNC Group",
+                    "posted_by": "Meera Hr Verticals",
+                    "account_digest": eng._hash_account_id("acct_owner_1"),
+                    "url": jd_url,
+                    "attempt_started_at": (action_utc - timedelta(minutes=2)).isoformat(),
+                    "submission_action_at": action_utc.isoformat(),
+                }
+
+                async with async_playwright() as p:
+                    b = await p.chromium.launch(headless=True)
+                    ctx = await b.new_context()
+                    pg = await ctx.new_page()
+                    state = {"case": "pre_click_60s"}
+
+                    async def _route(route):
+                        url = route.request.url
+                        c = state["case"]
+                        if "job-listings-" in url:
+                            await route.fulfill(status=200, content_type="text/html", body='<html><body><script>window.__INITIAL_STATE__={user:{profileId:"acct_owner_1"}};</script><button>Apply</button></body></html>')
+                        elif "applyapi/v5/history" in url:
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": [{"jobId": "251126034129", "jobTitle": "Dot Net Developer", "company": "Meera Hr Verticals"}]}))
+                        elif "applyapi/v3/history-description" in url:
+                            if c == "pre_click_60s":
+                                dt = (action_utc - timedelta(seconds=60)).astimezone(ist).strftime("%Y-%m-%d %H:%M:%S")
+                            elif c == "pre_action_1s":
+                                dt = (action_utc - timedelta(seconds=1)).astimezone(ist).strftime("%Y-%m-%d %H:%M:%S")
+                            elif c == "near_future_2m":
+                                dt = (now_utc + timedelta(minutes=2)).astimezone(ist).strftime("%Y-%m-%d %H:%M:%S")
+                            elif c == "date_only":
+                                dt = "09 Dec '26"
+                            elif c == "ist_rollover":
+                                dt = "2026-12-10 00:00:02"
+                            else:
+                                dt = now_utc.astimezone(ist).strftime("%Y-%m-%d %H:%M:%S")
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobDetails": {"jobId": "251126034129"}, "status": [{"statusValue": "Applied", "dateTime": dt}]}))
+                        elif "myapply/historypage" in url:
+                            if c == "account_changed":
+                                acct_js = 'window.__INITIAL_STATE__ = { user: { profileId: "acct_other_2" } };'
+                            elif c == "missing_acct":
+                                acct_js = ""
+                            else:
+                                acct_js = 'window.__INITIAL_STATE__ = { user: { profileId: "acct_owner_1" } };'
+                            html = f"""<html><body><div class="nI-gNb-drawer">User</div><script>
+                                {acct_js}
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
+                            </script></body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg.route("**/*", _route)
+
+                    # 1. All unsafe cases must be rejected
+                    for case in ("pre_click_60s", "pre_action_1s", "near_future_2m", "date_only", "account_changed", "missing_acct"):
+                        state["case"] = case
+                        ok, _shot, reason = await eng._verify_submission_fallback(
+                            pg, job_info=base_info, timestamp=f"t66_{case}", pre_apply_verified=True
+                        )
+                        self.assertFalse(ok, f"Expected rejection for {case}, got ok=True ({reason})")
+
+                    # Missing expected account_digest in job_info must also reject
+                    no_acct_info = {**base_info, "account_digest": ""}
+                    state["case"] = "valid"
+                    ok_no, _shot, reason_no = await eng._verify_submission_fallback(
+                        pg, job_info=no_acct_info, timestamp="t66_no_acct", pre_apply_verified=True
+                    )
+                    self.assertFalse(ok_no)
+                    self.assertEqual(reason_no, "missing_account_identity")
+
+                    # 2. IST midnight rollover (23:59:58 IST action -> 00:00:02 IST next day confirmation) must pass
+                    state["case"] = "ist_rollover"
+                    roll_action_utc = datetime(2026, 12, 9, 23, 59, 58, tzinfo=ist).astimezone(timezone.utc)
+                    roll_now_utc = datetime(2026, 12, 10, 0, 0, 5, tzinfo=ist).astimezone(timezone.utc)
+                    roll_info = {**base_info, "submission_action_at": roll_action_utc.isoformat()}
+                    real_dt = datetime
+                    with patch("src.automation.naukri_apply_engine.datetime") as mock_dt:
+                        mock_dt.now.return_value = roll_now_utc
+                        mock_dt.strptime.side_effect = real_dt.strptime
+                        mock_dt.fromisoformat.side_effect = real_dt.fromisoformat
+                        ok_roll, _shot, src_roll = await eng._verify_submission_fallback(
+                            pg, job_info=roll_info, timestamp="t66_roll", pre_apply_verified=True
+                        )
+                    self.assertTrue(ok_roll)
+                    self.assertEqual(src_roll, "myapply_history_api")
+
+                    # 3. Real dashboard API fetch path (no __INITIAL_STATE__, requires appid=107/systemid=Naukri headers) + >5s future rejection
+                    pg_api = await ctx.new_page()
+                    api_case = {"future_6s": False}
+
+                    async def _route_api(route):
+                        url = route.request.url
+                        if "users/self/dashboard" in url:
+                            hdrs = route.request.headers
+                            if hdrs.get("appid") == "107" and hdrs.get("systemid") == "Naukri":
+                                await route.fulfill(status=200, content_type="application/json", body=json.dumps({"dashBoard": {"profileId": "acct_api_real_789"}}))
+                            else:
+                                await route.fulfill(status=400, content_type="application/json", body="{}")
+                        elif "job-listings-" in url:
+                            await route.fulfill(status=200, content_type="text/html", body="<html><body><button>Apply</button></body></html>")
+                        elif "applyapi/v5/history" in url:
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"applyDetails": [{"jobId": "251126034129", "jobTitle": "Dot Net Developer", "company": "Meera Hr Verticals"}]}))
+                        elif "applyapi/v3/history-description" in url:
+                            offset = timedelta(seconds=10) if api_case["future_6s"] else timedelta(seconds=0)
+                            dt = (datetime.now(ist) + offset).strftime("%Y-%m-%d %H:%M:%S")
+                            await route.fulfill(status=200, content_type="application/json", body=json.dumps({"jobDetails": {"jobId": "251126034129"}, "status": [{"statusValue": "Applied", "dateTime": dt}]}))
+                        elif "myapply/historypage" in url:
+                            html = """<html><body><script>
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v5/history?pageSize=10');
+                                fetch('/cloudgateway-apply/whtma-services/v0/applyapi/v3/history-description?jobId=251126034129');
+                            </script></body></html>"""
+                            await route.fulfill(status=200, content_type="text/html", body=html)
+                        else:
+                            await route.abort()
+
+                    await pg_api.route("**/*", _route_api)
+                    await pg_api.goto(jd_url)
+                    acct_dig = await eng._capture_authenticated_account_digest(pg_api)
+                    self.assertEqual(acct_dig, eng._hash_account_id("acct_api_real_789"))
+                    api_info = {**base_info, "account_digest": acct_dig, "submission_action_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()}
+                    api_case["future_6s"] = True
+                    ok_f10, _shot, _r = await eng._verify_submission_fallback(pg_api, job_info=api_info, timestamp="t66_f10", pre_apply_verified=True)
+                    self.assertFalse(ok_f10)
+                    api_case["future_6s"] = False
+                    ok_ok, _shot, src_ok = await eng._verify_submission_fallback(pg_api, job_info=api_info, timestamp="t66_ok", pre_apply_verified=True)
+                    self.assertTrue(ok_ok)
+                    self.assertEqual(src_ok, "myapply_history_api")
                     await b.close()
 
         asyncio.run(_run())
