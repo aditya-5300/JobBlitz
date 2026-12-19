@@ -1563,7 +1563,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_31_phase244_4_retry_failed_status_mapping_and_job_info(self):
         from src.api.main import _execute_retry_failed_jobs
-        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_PRE_SUBMISSION, ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_PRE_SUBMISSION, ATTEMPT_SUBMITTED_UNCONFIRMED
 
         # Seed prior failed/error records including 271126501129 (path_3_external_ats, retry_count=2)
         seeds = {
@@ -1997,7 +1997,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_41_phase244_5_path2_contenteditable_and_checkbox_selection(self):
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
-        from src.automation.submission_state import ATTEMPT_CONFIRMED
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
 
         checked = []
 
@@ -2198,7 +2198,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_45_phase244_6_manual_apply_durable_persistence_and_pending_questions(self):
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
-        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_PRE_SUBMISSION
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_PRE_SUBMISSION
         from src.core.db.store import list_queue_items, load_applications, load_pending_questions, upsert_pending_question
 
         client, uid = self._authed_client()
@@ -2571,6 +2571,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_51_phase244_8_real_browser_manual_apply_ui_rendering(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from config.settings import settings
 
@@ -2663,9 +2664,10 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_52_phase244_8_real_browser_path2_radio_checkbox_and_disabled_save(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
-        from src.automation.submission_state import ATTEMPT_CONFIRMED
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
 
         drawer_html = """<!doctype html><html><body>
         <h1 class="styles_jd-header-title__rZwM1">Dot Net Developer</h1>
@@ -2801,6 +2803,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_54_phase244_8_adversarial_hidden_radio_fieldset_and_unmatched_option(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -2838,9 +2841,10 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_55_phase244_9_real_browser_drawer_removal_navigation_and_green_confirmation(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
-        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
 
         async def _run():
             with tempfile.TemporaryDirectory() as tmp:
@@ -2973,6 +2977,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_56_phase244_9_fallback_rejects_wrong_id_same_title_stale_and_auth_loss(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3036,9 +3041,10 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
     def test_57_phase244_9_resolve_and_reapply_lifecycle_and_needs_review_ui(self):
         from unittest.mock import AsyncMock
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.pending_questions_manager import PendingQuestionsManager
-        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
 
         enqueue_job(self.uid, "031226015081", dry_run=False, payload={
             "job_id": "031226015081",
@@ -3176,6 +3182,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_59_phase244_9_adversarial_confirmation_sidebar_negative_and_wrong_job(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3328,6 +3335,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
     def test_62_phase244_10_real_browser_applyapi_v5_v3_and_recruiter_alias(self):
         from datetime import datetime, timedelta, timezone
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3427,6 +3435,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
     def test_63_phase244_10_fallback_rejects_stale_timestamp_wrong_id_and_malformed_schema(self):
         from datetime import datetime, timedelta, timezone
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -3497,6 +3506,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_64_phase244_10_ui_pending_to_http409_needs_review_and_polling_race(self):
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
 
         async def _ui():
@@ -3556,6 +3566,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
     def test_65_phase244_10_adversarial_future_ts_polling_race_and_refresh_error(self):
         from datetime import datetime, timedelta, timezone
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
         from src.core.profile_repository import ProfileRepository
@@ -3692,6 +3703,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
     def test_66_phase244_10_1_gate2_blockers_and_ist_rollover(self):
         from datetime import datetime, timedelta, timezone
         from datetime import timezone
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
 
@@ -4001,6 +4013,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_69_phase244_11_browser_batch_500_scheduler_and_portals(self):
         """Real-browser test for Naukri-only default portal, HTTP 500 sanitized reset, and paused_error cron UI."""
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         html_path = Path(__file__).resolve().parent.parent / "src" / "api" / "templates" / "index.html"
         html_body = html_path.read_text(encoding="utf-8")
@@ -4169,6 +4182,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_71_phase244_12_chatbot_readiness_intro_and_typing(self):
         """Real-browser test: wait for typing indicator to clear, skip intro bubbles, and answer genuine profile question."""
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.core.profile_repository import ProfileRepository
         ProfileRepository().add_qa_answer("How many years of experience do you have in C#?", "2 years")
@@ -4226,6 +4240,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_72_phase244_12_readiness_timeout_and_drawer_replacement(self):
         """Real-browser test: bounded timeout on intro-only/typing-stuck drawer and safe re-resolution on drawer replacement."""
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.core.profile_repository import ProfileRepository
         ProfileRepository().add_qa_answer("Are you currently residing in Pune?", "Yes")
@@ -4302,6 +4317,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
     def test_73_phase244_12_adversarial_stale_prompt_and_typing_selector(self):
         """Adversarial real-browser test: multi-step delayed transition, typing-box wrapper non-interference, and imperative cues."""
+        from unittest.mock import AsyncMock
         from playwright.async_api import async_playwright
         from src.core.profile_repository import ProfileRepository
         ProfileRepository().add_qa_answer("Are you currently residing in Pune?", "Yes")
@@ -4366,6 +4382,374 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                 await b.close()
 
         asyncio.run(_run())
+
+    def test_74_phase244_13_profile_update_chatbot_vs_pre_submission_questionnaire(self):
+        import asyncio
+        import functools
+        import http.server
+        import socketserver
+        import threading
+        from unittest.mock import AsyncMock
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.submission_state import ATTEMPT_CONFIRMED, ATTEMPT_SUBMITTED_UNCONFIRMED
+
+        html_a1 = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software developer</h1>
+        <div class="jd-header-comp-name"><a title="Persistent">Persistent</a></div>
+        <button id="apply-button" onclick="
+          this.style.display='none';
+          document.getElementById('already-applied').style.display='inline-block';
+          document.getElementById('drawer').style.display='block';
+        ">Apply</button>
+        <span id="already-applied" class="already-applied" style="display:none;">Applied</span>
+        <div id="drawer" class="chatbot_Drawer" style="display:none;">
+          <div class="botMsg"><span>Hi Aditya! we request you to spend 1-2 minutes to update your profile.</span></div>
+          <div class="botMsg"><span>This helps us to recommend better jobs for you and an updated profile receives higher recruiter actions.</span></div>
+          <div class="textAreaWrapper"><input type="text" placeholder="e.g. 1 year" /></div>
+          <div class="sendMsg">Save</div>
+        </div>
+        </body></html>"""
+
+        html_a2 = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software developer</h1>
+        <div class="jd-header-comp-name"><a title="Persistent">Persistent</a></div>
+        <div id="drawer" class="chatbot_Drawer">
+          <div class="botMsg"><span>Hi Aditya! we request you to spend 1-2 minutes to update your profile.</span></div>
+          <div class="botMsg"><span>This helps us to recommend better jobs for you and an updated profile receives higher recruiter actions.</span></div>
+          <div class="textAreaWrapper"><input type="text" placeholder="e.g. 1 year" /></div>
+          <div class="sendMsg">Save</div>
+        </div>
+        </body></html>"""
+
+        html_c = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software developer</h1>
+        <div class="jd-header-comp-name"><a title="Persistent">Persistent</a></div>
+        <button id="apply-button" onclick="document.getElementById('drawer').style.display='block';">Apply</button>
+        <div id="drawer" class="chatbot_Drawer" style="display:none;">
+          <div class="botMsg"><span>Are you currently residing in Pune?</span></div>
+          <label><input type="radio" name="q1" value="Yes" /> Yes</label>
+          <label><input type="radio" name="q1" value="No" /> No</label>
+          <button type="button" class="sendMsg" onclick="
+            document.getElementById('drawer').style.display='none';
+            document.getElementById('done-banner').style.display='block';
+          ">Save</button>
+        </div>
+        <div id="done-banner" style="display:none;">Your application has been submitted successfully</div>
+        </body></html>"""
+
+        async def _run():
+            from src.automation.naukri_scraper import NaukriJobScraper
+
+            class _LiveBF:
+                def __init__(self, pg):
+                    self._pg = pg
+                    self.context = pg.context
+                async def init_session(self):
+                    return self._pg.context, self._pg
+                async def human_delay(self, *a, **k):
+                    return None
+                async def start(self):
+                    return None
+                async def create_page(self):
+                    return self._pg
+                async def close(self):
+                    return None
+
+            pages = {
+                "141226016227": html_a1,
+                "141226016228": html_a2,
+                "141226016229": html_c,
+            }
+
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                ctx = await b.new_context()
+
+                async def _handle_route(route):
+                    req_url = route.request.url
+                    for jid, html in pages.items():
+                        if jid in req_url:
+                            await route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+                            return
+                    await route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body></body></html>")
+
+                await ctx.route("https://www.naukri.com/**", _handle_route)
+                page = await ctx.new_page()
+
+                # A1: Easy Apply succeeds (#already-applied) + profile-update chatbot opens -> applied
+                engine = NaukriAutoApplyEngine(headless=True, dry_run=False)
+                url_a1 = "https://www.naukri.com/job-listings-software-developer-persistent-141226016227"
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(engine, "check_page_authenticated", return_value={"healthy": True, "account_id": "acct_1"}),
+                ):
+                    res_a1 = await engine.apply_to_job(
+                        url_a1, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "141226016227", "title": "Software developer", "company": "Persistent"},
+                    )
+                self.assertEqual(res_a1["status"], "applied", res_a1)
+                self.assertEqual(res_a1.get("attempt_state"), ATTEMPT_CONFIRMED, res_a1)
+
+                # A2: Profile-update banner without #already-applied, WITH trusted fallback confirmation -> applied
+                url_a2 = "https://www.naukri.com/job-listings-software-developer-persistent-141226016228"
+                await page.goto(url_a2)
+                with patch.object(
+                    engine,
+                    "_verify_submission_fallback",
+                    new=AsyncMock(return_value=(True, None, "naukri_history_description")),
+                ):
+                    res_a2 = await engine._execute_path_2_questionnaire(
+                        page, False, False, "20261219_220625",
+                        job_info={
+                            "job_id": "141226016228",
+                            "job_url": url_a2,
+                            "title": "Software developer",
+                            "company": "Persistent",
+                            "pre_apply_verified": True,
+                            "submission_action_at": "2026-12-19T22:06:25+05:30",
+                        },
+                    )
+                self.assertEqual(res_a2["status"], "applied", res_a2)
+                self.assertEqual(res_a2.get("attempt_state"), ATTEMPT_CONFIRMED, res_a2)
+
+                # B: Generic profile-update intro AFTER Apply click WITHOUT trusted confirmation -> NEVER infers applied, remains uncertain
+                await page.goto(url_a2)
+                with patch.object(
+                    engine,
+                    "_verify_submission_fallback",
+                    new=AsyncMock(return_value=(False, None, "no_confirmed_match")),
+                ):
+                    res_b = await engine._execute_path_2_questionnaire(
+                        page, False, False, "20261219_220625",
+                        job_info={
+                            "job_id": "141226016228",
+                            "job_url": url_a2,
+                            "title": "Software developer",
+                            "company": "Persistent",
+                            "pre_apply_verified": True,
+                            "submission_action_at": "2026-12-19T22:06:25+05:30",
+                        },
+                    )
+                self.assertNotEqual(res_b["status"], "applied", res_b)
+                self.assertEqual(res_b["status"], "uncertain", res_b)
+                self.assertTrue(res_b.get("uncertain"), res_b)
+                self.assertEqual(res_b.get("attempt_state"), ATTEMPT_SUBMITTED_UNCONFIRMED, res_b)
+
+                # C: Genuine pre-submission questionnaire still enters Path 2 and answers
+                url_c = "https://www.naukri.com/job-listings-software-developer-persistent-141226016229"
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(engine, "check_page_authenticated", return_value={"healthy": True, "account_id": "acct_1"}),
+                ):
+                    res_c = await engine.apply_to_job(
+                        url_c, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "141226016229", "title": "Software developer", "company": "Persistent"},
+                    )
+                self.assertEqual(res_c["status"], "needs_user_answer", res_c)
+                self.assertEqual(res_c.get("missing_question"), "Are you currently residing in Pune?", res_c)
+
+                await b.close()
+        asyncio.run(_run())
+
+    def test_75_phase244_13_block_classification_and_manual_dismissed_retry(self):
+        import src.core.locks
+        from unittest.mock import AsyncMock
+        from src.automation.apply_cycle_helper import filter_unapplied_jobs
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.core.db.models import JobQueueItem
+        from src.core.db.engine import get_session
+        from src.core.db.store import (
+            classify_job_block_status,
+            delete_pending_question,
+            load_applications,
+            upsert_application,
+            upsert_pending_question,
+        )
+
+        client, uid = self._authed_client()
+
+        # 1. Truthful classify_job_block_status() across all states
+        with patch("src.core.locks.is_shutting_down", return_value=True):
+            st, _ = classify_job_block_status(uid, "9900000751", dry_run=False)
+            self.assertEqual(st, "shutdown")
+
+        with get_session() as session:
+            session.add(JobQueueItem(
+                user_id=uid,
+                job_id="9900000752",
+                portal="naukri",
+                url="https://www.naukri.com/job-listings-9900000752",
+                title="Leased Job",
+                company="Acme",
+                status="leased",
+                lease_owner="worker-test",
+            ))
+            session.commit()
+        st, _ = classify_job_block_status(uid, "9900000752", dry_run=False)
+        self.assertEqual(st, "busy_job")
+
+        upsert_application(uid, "9900000753", {
+            "job_id": "9900000753",
+            "title": "Uncertain Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000753",
+            "status": "uncertain",
+            "uncertain": True,
+            "dry_run": False,
+        })
+        st, _ = classify_job_block_status(uid, "9900000753", dry_run=False)
+        self.assertEqual(st, "uncertain")
+
+        upsert_application(uid, "9900000754", {
+            "job_id": "9900000754",
+            "title": "Applied Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000754",
+            "status": "applied",
+            "dry_run": False,
+        })
+        st, _ = classify_job_block_status(uid, "9900000754", dry_run=False)
+        self.assertEqual(st, "already_applied")
+
+        upsert_application(uid, "9900000755", {
+            "job_id": "9900000755",
+            "title": "Pending Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000755",
+            "status": "needs_user_answer",
+            "attempt_state": "pre_submission",
+            "dry_run": False,
+        })
+        upsert_pending_question(uid, "9900000755", {
+            "job_id": "9900000755",
+            "title": "Pending Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000755",
+            "question": "Notice period?",
+        })
+        st, msg = classify_job_block_status(uid, "9900000755", dry_run=False)
+        self.assertEqual(st, "needs_user_answer")
+        self.assertIn("Action Center", msg)
+
+        delete_pending_question(uid, "9900000755")
+        st, msg = classify_job_block_status(uid, "9900000755", dry_run=False)
+        self.assertEqual(st, "needs_user_answer")
+        self.assertIn("dismissed", msg.lower())
+
+        upsert_application(uid, "9900000756", {
+            "job_id": "9900000756",
+            "title": "Max Retries Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000756",
+            "status": "failed",
+            "retry_count": 3,
+            "dry_run": False,
+        })
+        st, _ = classify_job_block_status(uid, "9900000756", dry_run=False)
+        self.assertEqual(st, "retry_limit_reached")
+
+        upsert_application(uid, "9900000757", {
+            "job_id": "9900000757",
+            "title": "Skipped Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000757",
+            "status": "skipped",
+            "dry_run": False,
+        })
+        st, _ = classify_job_block_status(uid, "9900000757", dry_run=False)
+        self.assertEqual(st, "skipped")
+
+        upsert_application(uid, "9900000758", {
+            "job_id": "9900000758",
+            "title": "Generic Blocked Job",
+            "company": "Acme",
+            "url": "https://www.naukri.com/job-listings-9900000758",
+            "status": "failed",
+            "retry_count": 1,
+            "dry_run": False,
+        })
+        st, _ = classify_job_block_status(uid, "9900000758", dry_run=False)
+        self.assertEqual(st, "blocked")
+
+        # 2. Manual Single URL retry flow for dismissed pre-submission needs_user_answer
+        retry_url = "https://www.naukri.com/job-listings-software-developer-9900000759"
+        upsert_application(uid, "9900000759", {
+            "job_id": "9900000759",
+            "title": "Software Developer",
+            "company": "Persistent",
+            "url": retry_url,
+            "status": "needs_user_answer",
+            "attempt_state": "pre_submission",
+            "uncertain": False,
+            "retry_count": 0,
+            "dry_run": False,
+        })
+        upsert_pending_question(uid, "9900000759", {
+            "job_id": "9900000759",
+            "title": "Software Developer",
+            "company": "Persistent",
+            "url": retry_url,
+            "question": "Notice period?",
+        })
+
+        # While pending question is active, Manual Single URL returns 409 needs_user_answer
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_apply:
+            r_pending = client.post("/api/naukri/auto-apply", json={"job_url": retry_url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_pending.status_code, 409, r_pending.text)
+        self.assertEqual(r_pending.json()["status"], "needs_user_answer")
+        m_apply.assert_not_called()
+
+        # Dismiss pending question: Batch/Autopilot filter_unapplied_jobs STILL blocks it
+        delete_pending_question(uid, "9900000759")
+        batch_eligible, _, _ = filter_unapplied_jobs(
+            [{"job_id": "9900000759", "url": retry_url, "title": "Software Developer", "company": "Persistent"}],
+            load_applications(uid),
+            dry_run=False,
+            excluded_companies=None,
+        )
+        self.assertEqual(batch_eligible, [])
+
+        # Explicit Manual Single URL retry IS permitted and live Naukri #already-applied prevents duplicate submission
+        with patch.object(
+                 NaukriAutoApplyEngine,
+                 "apply_to_job",
+                 new=AsyncMock(return_value={
+                     "job_url": retry_url,
+                     "job_id": "9900000759",
+                     "title": "Software Developer",
+                     "company": "Persistent",
+                     "status": "already_applied",
+                     "path": "already_applied",
+                     "attempt_state": "confirmed",
+                     "dry_run": False,
+                 }),
+             ) as m_retry_apply:
+            r_retry = client.post("/api/naukri/auto-apply", json={"job_url": retry_url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_retry.status_code, 200, r_retry.text)
+        self.assertEqual(r_retry.json()["status"], "already_applied")
+        m_retry_apply.assert_awaited_once()
+
+        # Uncertain record cannot be retried via Manual Single URL even if pending question is dismissed
+        uncertain_url = "https://www.naukri.com/job-listings-uncertain-9900000760"
+        upsert_application(uid, "9900000760", {
+            "job_id": "9900000760",
+            "title": "Uncertain Job",
+            "company": "Acme",
+            "url": uncertain_url,
+            "status": "needs_user_answer",
+            "attempt_state": "submitted_unconfirmed",
+            "uncertain": True,
+            "retry_count": 0,
+            "dry_run": False,
+        })
+        with patch.object(NaukriAutoApplyEngine, "apply_to_job") as m_uncertain_apply:
+            r_unc = client.post("/api/naukri/auto-apply", json={"job_url": uncertain_url, "location": "Pune", "dry_run": False})
+        self.assertEqual(r_unc.status_code, 409, r_unc.text)
+        self.assertEqual(r_unc.json()["status"], "uncertain")
+        m_uncertain_apply.assert_not_called()
 
 
 if __name__ == "__main__":

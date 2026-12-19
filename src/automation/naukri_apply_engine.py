@@ -427,6 +427,7 @@ class NaukriAutoApplyEngine:
             result["clicked_apply"] = True
             result["attempt_state"] = ATTEMPT_SUBMITTED_UNCONFIRMED
             job_info["submission_action_at"] = datetime.now(timezone.utc).isoformat()
+            job_info["pre_apply_verified"] = (not pre_click_applied)
             await apply_btn.click(force=True)
 
             # Poll concurrently for popup, external redirect, fresh Easy Apply confirmation, or questionnaire
@@ -455,16 +456,6 @@ class NaukriAutoApplyEngine:
                         context, page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
                     )
 
-                has_questionnaire = await self._detect_in_app_questionnaire(page)
-                if has_questionnaire:
-                    if not popup_page_task.done():
-                        popup_page_task.cancel()
-                    logger.info("Detected In-App Questionnaire / Chatbot Modal. Executing Path 2...")
-                    result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
-                    return await self._execute_path_2_questionnaire(
-                        page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
-                    )
-
                 is_success = await self._check_easy_apply_success(
                     page, allow_applied_button=(not pre_click_applied), job_info=job_info
                 )
@@ -478,6 +469,16 @@ class NaukriAutoApplyEngine:
                     result["message"] = "1-Click Easy Apply completed directly using your authenticated Naukri profile."
                     result["proof_screenshot"] = None
                     return result
+
+                has_questionnaire = await self._detect_in_app_questionnaire(page)
+                if has_questionnaire:
+                    if not popup_page_task.done():
+                        popup_page_task.cancel()
+                    logger.info("Detected In-App Questionnaire / Chatbot Modal. Executing Path 2...")
+                    result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
+                    return await self._execute_path_2_questionnaire(
+                        page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
+                    )
 
                 quota_msg = await self._detect_daily_quota_limit(page)
                 if quota_msg:
@@ -1637,15 +1638,16 @@ class NaukriAutoApplyEngine:
                             "proof_screenshot": fb_shot,
                             "dry_run": dry_run,
                         }
+                post_click_ambiguous = bool(submitted_in_drawer or (not dry_run and bool((job_info or {}).get("submission_action_at"))))
                 diag_shot = await self._capture_path2_diagnostic(
                     page, page, reason="context_destroyed", timestamp=timestamp, step=step, q_text=last_prompt or ""
                 )
                 return {
                     "path": "path_2_in_app_questionnaire",
-                    "status": "uncertain" if submitted_in_drawer else "failed",
-                    "uncertain": bool(submitted_in_drawer),
-                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
-                    "clicked_apply": submitted_in_drawer,
+                    "status": "uncertain" if post_click_ambiguous else "failed",
+                    "uncertain": post_click_ambiguous,
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if post_click_ambiguous else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": post_click_ambiguous,
                     "message": "Questionnaire context destroyed before confirmation.",
                     "questions_answered": answered_questions,
                     "proof_screenshot": diag_shot,
@@ -1653,18 +1655,54 @@ class NaukriAutoApplyEngine:
                 }
 
             scope = modal_container or page
+            is_profile_update_banner = await self._has_profile_update_intro_banner(scope) if (step == 0 and not dry_run) else False
+            if step == 0 and not dry_run and (readiness_state.startswith("timeout_") or is_profile_update_banner):
+                # Post-Easy-Apply profile-update chatbots can appear after Naukri already accepted the application.
+                # Verify only with trusted same-account, exact-job submission evidence; never infer from intro text alone.
+                confirmed, conf_shot, conf_src = await self._verify_post_apply_with_trusted_evidence(
+                    page, job_info=job_info, timestamp=timestamp
+                )
+                if confirmed:
+                    logger.info(f"Post-Apply profile-update chatbot detected after verified submission ({conf_src}).")
+                    return {
+                        "path": "path_1_easy_apply",
+                        "status": "applied",
+                        "attempt_state": ATTEMPT_CONFIRMED,
+                        "clicked_apply": True,
+                        "message": f"1-Click Easy Apply completed (post-submission profile-update chatbot verified via {conf_src}).",
+                        "questions_answered": answered_questions,
+                        "proof_screenshot": conf_shot,
+                        "dry_run": dry_run,
+                    }
+                if is_profile_update_banner and bool((job_info or {}).get("submission_action_at")):
+                    diag_shot = await self._capture_path2_diagnostic(
+                        page, scope, reason="post_apply_profile_update_unconfirmed", timestamp=timestamp, step=step, q_text=q_text or (last_prompt or "")
+                    )
+                    return {
+                        "path": "path_2_in_app_questionnaire",
+                        "status": "uncertain",
+                        "uncertain": True,
+                        "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED,
+                        "clicked_apply": True,
+                        "message": "Post-Apply profile-update drawer appeared after Apply click, but submission could not be confirmed; marked uncertain to prevent duplicate apply.",
+                        "questions_answered": answered_questions,
+                        "proof_screenshot": diag_shot,
+                        "dry_run": dry_run,
+                    }
+
             if readiness_state.startswith("timeout_"):
                 if await self._check_easy_apply_success(page, job_info=job_info):
                     break
+                post_click_ambiguous = bool(submitted_in_drawer or (not dry_run and bool((job_info or {}).get("submission_action_at"))))
                 diag_shot = await self._capture_path2_diagnostic(
                     page, scope, reason=readiness_state, timestamp=timestamp, step=step, q_text=q_text or (last_prompt or "")
                 )
                 return {
                     "path": "path_2_in_app_questionnaire",
-                    "status": "uncertain" if submitted_in_drawer else "failed",
-                    "uncertain": bool(submitted_in_drawer),
-                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
-                    "clicked_apply": submitted_in_drawer,
+                    "status": "uncertain" if post_click_ambiguous else "failed",
+                    "uncertain": post_click_ambiguous,
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if post_click_ambiguous else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": post_click_ambiguous,
                     "message": f"Questionnaire did not become ready ({readiness_state}); stopped safely without guessing.",
                     "questions_answered": answered_questions,
                     "proof_screenshot": diag_shot,
@@ -1674,15 +1712,16 @@ class NaukriAutoApplyEngine:
             if q_text == "":
                 if await self._check_easy_apply_success(page, job_info=job_info):
                     break
+                post_click_ambiguous = bool(submitted_in_drawer or (not dry_run and bool((job_info or {}).get("submission_action_at"))))
                 diag_shot = await self._capture_path2_diagnostic(
                     page, page, reason="empty_prompt_context_lost", timestamp=timestamp, step=step, q_text=last_prompt or ""
                 )
                 return {
                     "path": "path_2_in_app_questionnaire",
-                    "status": "uncertain" if submitted_in_drawer else "failed",
-                    "uncertain": bool(submitted_in_drawer),
-                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
-                    "clicked_apply": submitted_in_drawer,
+                    "status": "uncertain" if post_click_ambiguous else "failed",
+                    "uncertain": post_click_ambiguous,
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if post_click_ambiguous else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": post_click_ambiguous,
                     "message": "Questionnaire drawer lost context or had no active question.",
                     "questions_answered": answered_questions,
                     "proof_screenshot": diag_shot,
@@ -2129,6 +2168,42 @@ class NaukriAutoApplyEngine:
         if re.match(r"^(hi|hello|hey)\b", low) and len(low) <= 120:
             return True
         return False
+
+    async def _has_profile_update_intro_banner(self, scope) -> bool:
+        """Return True if scope contains a visible post-apply profile-update intro banner."""
+        try:
+            eval_fn = getattr(scope, "evaluate", None)
+            if not callable(eval_fn):
+                return False
+            res = await eval_fn(
+                """sc => {
+                    const root = (sc && typeof sc.querySelectorAll === 'function') ? sc : document;
+                    for (const el of root.querySelectorAll(".botMsg, div[class*='botMsg'], .bot-msg, .msg")) {
+                        const t = (el.innerText || '').toLowerCase();
+                        if (t.includes('couple of minutes to update your profile') || t.includes('recommend better jobs') || t.includes('higher recruiter actions')) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            return res is True
+        except Exception:
+            return False
+
+    async def _verify_post_apply_with_trusted_evidence(
+        self, page: Page, *, job_info: Optional[Dict[str, Any]], timestamp: str
+    ) -> Tuple[bool, Optional[str], str]:
+        """Verify if the target job was already submitted using strict same-account, exact-job evidence."""
+        info = job_info if isinstance(job_info, dict) else {}
+        pre_ok = bool(info.get("pre_apply_verified"))
+        if await self._check_easy_apply_success(page, allow_applied_button=pre_ok, job_info=info):
+            return True, None, "easy_apply_dom"
+        if pre_ok and info.get("submission_action_at"):
+            return await self._verify_submission_fallback(
+                page, job_info=info, timestamp=timestamp, pre_apply_verified=True
+            )
+        return False, None, "unconfirmed"
 
     async def _has_visible_typing_indicator(self, scope) -> bool:
         """Return True if a chatbot typing animation or dot-bubble is visible in scope."""

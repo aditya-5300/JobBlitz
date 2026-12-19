@@ -1138,7 +1138,13 @@ def classify_job_block_status(
     job_id: str,
     dry_run: bool = False,
 ) -> Tuple[str, str]:
-    """Return (status_code, user_message) explaining why a job cannot be claimed right now."""
+    """Return (status_code, user_message) explaining truthfully why a job cannot be claimed right now."""
+    from src.core.locks import is_shutting_down
+    if is_shutting_down():
+        return (
+            "shutdown",
+            "Server is shutting down. Please try again after restart.",
+        )
     ensure_user_migrated(uid)
     with get_session(immediate=True) as s:
         _reclaim_expired_in_session(s, uid=uid)
@@ -1172,10 +1178,40 @@ def classify_job_block_status(
                     "already_applied",
                     "This job application has already been successfully submitted and verified. No further action is required.",
                 )
+            app_status = str(app_row.status or "").strip().lower()
+            if app_status == "needs_user_answer":
+                has_pq = (
+                    s.execute(
+                        select(PendingQuestionRecord.job_id).where(
+                            PendingQuestionRecord.user_id == uid,
+                            PendingQuestionRecord.job_id == job_id,
+                        )
+                    ).scalar_one_or_none()
+                    is not None
+                )
+                if has_pq:
+                    return (
+                        "needs_user_answer",
+                        "This job is paused awaiting your screening answer in Action Center.",
+                    )
+                return (
+                    "needs_user_answer",
+                    "This job previously paused for a screening question and was dismissed from Action Center.",
+                )
+            if app_status in ("failed", "error") and int(app_row.retry_count or 0) >= 3:
+                return (
+                    "retry_limit_reached",
+                    "Maximum retry attempts reached for this job.",
+                )
+            if app_status == "skipped":
+                return (
+                    "skipped",
+                    "This job was previously skipped and is not eligible for automatic retry.",
+                )
 
     return (
-        "busy_job",
-        "Another workflow is currently applying to this job. Please try again later.",
+        "blocked",
+        "This job is not currently eligible for application.",
     )
 
 

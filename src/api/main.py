@@ -688,6 +688,24 @@ async def naukri_auto_apply_api(req: NaukriApplyRequest):
         str(q.get("job_id") or "") == str(job_key) and str(q.get("portal") or "naukri").lower() == "naukri"
         for q in list_queue_items(uid, statuses=("leased",))
     )
+    if not unapplied and not active_leased:
+        # Permit explicit Manual Single URL retry for dismissed pre-submission needs_user_answer records
+        # (Batch/Autopilot keep filter_unapplied_jobs protection); engine still verifies live Naukri #already-applied first.
+        from src.core.db.store import load_pending_questions
+        prev_entry = ledger.get(job_key) if isinstance(ledger, dict) else None
+        if isinstance(prev_entry, dict):
+            prev_status = str(prev_entry.get("status") or "").strip().lower()
+            prev_attempt = str(prev_entry.get("attempt_state") or "").strip().lower()
+            prev_retries = int(prev_entry.get("retry_count", 0) or 0)
+            if (
+                prev_status == "needs_user_answer"
+                and not prev_entry.get("uncertain")
+                and prev_attempt == "pre_submission"
+                and prev_retries < 3
+                and job_key not in load_pending_questions(uid)
+            ):
+                job_entry["retry_count"] = prev_retries
+                unapplied = [job_entry]
     if not unapplied or active_leased:
         block_status, block_message = classify_job_block_status(uid, job_key, dry_run=req.dry_run)
         return JSONResponse(status_code=409, content={"status": block_status, "message": block_message})
