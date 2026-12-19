@@ -836,8 +836,12 @@ class NaukriAutoApplyEngine:
     async def _evaluate_already_applied_dom(self, page: Page) -> str:
         """Inspect scoped JD apply-header controls for target-bound already-applied evidence."""
         scoped_selectors = [
+            "#already-applied",
             "button#already-applied",
+            ".already-applied",
             "button.already-applied",
+            "[class*='jhc__apply'] #already-applied",
+            ".jd-header #already-applied",
             ".jd-header button:has-text('Already Applied')",
             ".jd-header span:has-text('Already Applied')",
             "[class*='jhc__apply'] button:has-text('Already Applied')",
@@ -860,8 +864,12 @@ class NaukriAutoApplyEngine:
                     if not txt or len(txt) > 80:
                         continue
                     low = txt.lower()
+                    is_trusted_applied_el = await el.evaluate(
+                        "e => (e.id || '').toLowerCase() === 'already-applied' || (!!e.classList && e.classList.contains('already-applied'))"
+                    )
                     if "already applied" not in low and "you have already applied" not in low:
-                        continue
+                        if not (is_trusted_applied_el and low == "applied"):
+                            continue
                     in_sidebar = await el.evaluate(
                         "e => !!e.closest('.similar-jobs, .sim-jobs, .srp-jobtuple-wrapper, [class*=\"similar\"], [class*=\"recommend\"], [class*=\"sidebar\"]')"
                     )
@@ -1314,7 +1322,20 @@ class NaukriAutoApplyEngine:
 
         try:
             await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-            await asyncio.sleep(1.5)
+            # Bounded wait for Naukri SPA apply-header hydration (#already-applied / #apply-button)
+            for _ in range(7):
+                hydrated = False
+                for h_sel in ("#already-applied", ".already-applied", "#apply-button", "#company-site-button"):
+                    try:
+                        h_el = await page.query_selector(h_sel)
+                        if h_el and await h_el.is_visible():
+                            hydrated = True
+                            break
+                    except Exception:
+                        pass
+                if hydrated:
+                    break
+                await asyncio.sleep(0.5)
             auth = await self.check_page_authenticated(page)
             if not auth.get("healthy"):
                 logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=auth_lost step=jd jid={target_jid}")
@@ -1331,7 +1352,7 @@ class NaukriAutoApplyEngine:
             if not jd_acct or jd_acct != expected_acct:
                 logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=account_identity_mismatch step=jd jid={target_jid}")
                 return False, None, "account_identity_mismatch"
-            if await self._assess_already_applied(page) == "already_applied":
+            if pre_apply_verified and await self._assess_already_applied(page) == "already_applied":
                 logger.info(f"[NAUKRI-CONFIRM] fallback_confirmed source=jd_already_applied jid={target_jid} acct_match=True")
                 settings.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                 shot = settings.SCREENSHOTS_DIR / f"naukri_confirmed_jd_{timestamp}.png"

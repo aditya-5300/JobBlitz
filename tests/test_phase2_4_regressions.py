@@ -4751,6 +4751,169 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(r_unc.json()["status"], "uncertain")
         m_uncertain_apply.assert_not_called()
 
+    def test_76_phase244_14_applied_hydration_preclick_dup_and_adversarial(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.naukri_scraper import NaukriJobScraper
+
+        # 1. Delayed #already-applied ("Applied") hydration after fallback reload
+        html_delayed = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="Bajaj Finance">Bajaj Finance</a></div>
+        <div id="mount"></div>
+        <script>
+          setTimeout(() => {
+            document.getElementById('mount').innerHTML = '<span id="already-applied" class="already-applied">Applied</span>';
+          }, 1200);
+        </script>
+        </body></html>"""
+
+        # 2. Pre-click existing #already-applied ("Applied") -> duplicate protection
+        html_pre_applied = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="Bajaj Finance">Bajaj Finance</a></div>
+        <span id="already-applied" class="already-applied">Applied</span>
+        </body></html>"""
+
+        # 3. Misleading sidebar #already-applied + generic non-already-applied button
+        html_sidebar_and_generic = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="Bajaj Finance">Bajaj Finance</a></div>
+        <button type="button">Applied</button>
+        <div class="similar-jobs"><span id="already-applied" class="already-applied">Applied</span></div>
+        </body></html>"""
+
+        # 4. Ambiguous: both #already-applied AND #apply-button visible
+        html_ambiguous = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="Bajaj Finance">Bajaj Finance</a></div>
+        <button id="apply-button">Apply</button>
+        <span id="already-applied" class="already-applied">Applied</span>
+        </body></html>"""
+
+        pages = {
+            "111226927351": html_delayed,
+            "111226927352": html_pre_applied,
+            "111226927353": html_sidebar_and_generic,
+            "111226927354": html_ambiguous,
+            "999999999999": html_pre_applied,  # wrong job ID
+        }
+
+        async def _run():
+            class _LiveBF:
+                def __init__(self, pg):
+                    self._pg = pg
+                    self.context = pg.context
+                async def init_session(self):
+                    return self._pg.context, self._pg
+                async def human_delay(self, *a, **k):
+                    return None
+                async def close(self):
+                    return None
+
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                ctx = await b.new_context()
+
+                async def _handle_route(route):
+                    req_url = route.request.url
+                    for jid, html in pages.items():
+                        if jid in req_url:
+                            await route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+                            return
+                    await route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body></body></html>")
+
+                await ctx.route("https://www.naukri.com/**", _handle_route)
+                page = await ctx.new_page()
+
+                eng = NaukriAutoApplyEngine(headless=True, dry_run=False)
+                base_info = {
+                    "job_id": "111226927351",
+                    "url": "https://www.naukri.com/job-listings-software-engineer-bajaj-finance-111226927351",
+                    "title": "Software Engineer",
+                    "company": "Bajaj Finance",
+                    "account_digest": "acct_digest_ok",
+                    "submission_action_at": "2026-12-20T00:35:54+00:00",
+                }
+
+                # A. Delayed Applied hydration -> confirmed via jd_already_applied
+                with (
+                    patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng, "_capture_authenticated_account_digest", new=AsyncMock(return_value="acct_digest_ok")),
+                ):
+                    ok, _, src = await eng._verify_submission_fallback(
+                        page, job_info=base_info, timestamp="20261220_004800", pre_apply_verified=True
+                    )
+                self.assertTrue(ok)
+                self.assertEqual(src, "jd_already_applied")
+
+                # B. pre_apply_verified=False -> never confirms via jd_already_applied
+                with (
+                    patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng, "_capture_authenticated_account_digest", new=AsyncMock(return_value="acct_digest_ok")),
+                ):
+                    ok_no_pre, _, _ = await eng._verify_submission_fallback(
+                        page, job_info=base_info, timestamp="20261220_004801", pre_apply_verified=False
+                    )
+                self.assertFalse(ok_no_pre)
+
+                # C. Wrong account digest -> rejected
+                with (
+                    patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng, "_capture_authenticated_account_digest", new=AsyncMock(return_value="other_acct_digest")),
+                ):
+                    ok_acct, _, src_acct = await eng._verify_submission_fallback(
+                        page, job_info=base_info, timestamp="20261220_004802", pre_apply_verified=True
+                    )
+                self.assertFalse(ok_acct)
+                self.assertEqual(src_acct, "account_identity_mismatch")
+
+                # D. Wrong job ID in URL -> rejected
+                wrong_jid_info = dict(base_info, url="https://www.naukri.com/job-listings-other-999999999999")
+                with (
+                    patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng, "_capture_authenticated_account_digest", new=AsyncMock(return_value="acct_digest_ok")),
+                ):
+                    ok_jid, _, src_jid = await eng._verify_submission_fallback(
+                        page, job_info=wrong_jid_info, timestamp="20261220_004803", pre_apply_verified=True
+                    )
+                self.assertFalse(ok_jid)
+                self.assertEqual(src_jid, "redirect_mismatch")
+
+                # E. Misleading sidebar #already-applied + generic "Applied" button -> rejected
+                await page.goto("https://www.naukri.com/job-listings-software-engineer-111226927353")
+                self.assertEqual(await eng._assess_already_applied(page), "not_applied")
+
+                # F. Ambiguous (#apply-button + #already-applied) -> "ambiguous"
+                await page.goto("https://www.naukri.com/job-listings-software-engineer-111226927354")
+                self.assertEqual(await eng._assess_already_applied(page), "ambiguous")
+
+                # G. Pre-click existing #already-applied ("Applied") -> already_applied, never clicks Apply
+                url_pre = "https://www.naukri.com/job-listings-software-engineer-bajaj-finance-111226927352"
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(eng, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng, "_detect_daily_quota_limit", return_value=None),
+                ):
+                    res_pre = await eng.apply_to_job(
+                        url_pre, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "111226927352", "title": "Software Engineer", "company": "Bajaj Finance"},
+                    )
+                self.assertEqual(res_pre["path"], "already_applied", res_pre)
+                self.assertEqual(res_pre["status"], "skipped", res_pre)
+                self.assertFalse(res_pre.get("clicked_apply"), res_pre)
+
+                await b.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
