@@ -3,14 +3,16 @@ import os
 import asyncio
 import hashlib
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Page, BrowserContext
 
 from config.settings import settings
 from src.core.logger import logger
+from src.core.locks import is_shutting_down
 from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import BrowserFactory
 from src.automation.workday_engine import WorkdayAutoApplyEngine
@@ -1551,9 +1553,9 @@ class NaukriAutoApplyEngine:
                     "dry_run": dry_run,
                 }
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.25)
 
-            # Check if finished
+            # Check if finished (once per step)
             if await self._check_easy_apply_success(page, job_info=job_info):
                 logger.info("Questionnaire submitted and verified successfully!")
                 break
@@ -1562,9 +1564,31 @@ class NaukriAutoApplyEngine:
                 logger.info("DRY-RUN MODE: Form questionnaire populated. Final submission skipped.")
                 break
 
-            # Resolve fresh active drawer per step (never reuse stale ElementHandles across rerender/navigation)
-            modal_container = await self._resolve_active_drawer(page)
-            if step > 0 and saw_drawer_initially and modal_container is None:
+            readiness_state, modal_container, q_text = await self._wait_for_questionnaire_step_ready(
+                page,
+                step=step,
+                saw_drawer_initially=saw_drawer_initially,
+                job_info=job_info,
+            )
+            if readiness_state == "shutdown":
+                logger.warning("Server shutting down during Path 2 questionnaire; stopping safely.")
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "Server shutting down during screening questionnaire.",
+                    "questions_answered": answered_questions,
+                    "dry_run": dry_run,
+                }
+            if readiness_state == "success":
+                logger.info("Questionnaire submitted and verified successfully!")
+                break
+            if dry_run and step >= 3:
+                logger.info("DRY-RUN MODE: Form questionnaire populated. Final submission skipped.")
+                break
+            if readiness_state == "drawer_gone":
                 if submitted_in_drawer and not dry_run:
                     fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
                         page, job_info=job_info, timestamp=timestamp, pre_apply_verified=True
@@ -1595,45 +1619,57 @@ class NaukriAutoApplyEngine:
                     "proof_screenshot": diag_shot,
                     "dry_run": dry_run,
                 }
-            scope = modal_container or page
-
-            # Find active question prompt text inside modal scope (never treat context loss as 'Screening Question')
-            try:
-                q_text = await self._get_current_question_text(scope)
-            except Exception as exc:
-                if self._is_context_loss_error(exc):
-                    if await self._check_easy_apply_success(page, job_info=job_info):
-                        break
-                    if submitted_in_drawer and not dry_run:
-                        fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
-                            page, job_info=job_info, timestamp=timestamp, pre_apply_verified=True
-                        )
-                        if fb_ok:
-                            return {
-                                "path": "path_2_in_app_questionnaire",
-                                "status": "applied",
-                                "attempt_state": ATTEMPT_CONFIRMED,
-                                "clicked_apply": True,
-                                "message": f"Successfully completed {len(answered_questions)} screening questions (verified via {fb_src}).",
-                                "questions_answered": answered_questions,
-                                "proof_screenshot": fb_shot,
-                                "dry_run": dry_run,
-                            }
-                    diag_shot = await self._capture_path2_diagnostic(
-                        page, page, reason="context_destroyed", timestamp=timestamp, step=step, q_text=last_prompt or ""
+            if readiness_state == "context_lost":
+                if await self._check_easy_apply_success(page, job_info=job_info):
+                    break
+                if submitted_in_drawer and not dry_run:
+                    fb_ok, fb_shot, fb_src = await self._verify_submission_fallback(
+                        page, job_info=job_info, timestamp=timestamp, pre_apply_verified=True
                     )
-                    return {
-                        "path": "path_2_in_app_questionnaire",
-                        "status": "uncertain" if submitted_in_drawer else "failed",
-                        "uncertain": bool(submitted_in_drawer),
-                        "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
-                        "clicked_apply": submitted_in_drawer,
-                        "message": "Questionnaire context destroyed before confirmation.",
-                        "questions_answered": answered_questions,
-                        "proof_screenshot": diag_shot,
-                        "dry_run": dry_run,
-                    }
-                raise
+                    if fb_ok:
+                        return {
+                            "path": "path_2_in_app_questionnaire",
+                            "status": "applied",
+                            "attempt_state": ATTEMPT_CONFIRMED,
+                            "clicked_apply": True,
+                            "message": f"Successfully completed {len(answered_questions)} screening questions (verified via {fb_src}).",
+                            "questions_answered": answered_questions,
+                            "proof_screenshot": fb_shot,
+                            "dry_run": dry_run,
+                        }
+                diag_shot = await self._capture_path2_diagnostic(
+                    page, page, reason="context_destroyed", timestamp=timestamp, step=step, q_text=last_prompt or ""
+                )
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": "Questionnaire context destroyed before confirmation.",
+                    "questions_answered": answered_questions,
+                    "proof_screenshot": diag_shot,
+                    "dry_run": dry_run,
+                }
+
+            scope = modal_container or page
+            if readiness_state.startswith("timeout_"):
+                if await self._check_easy_apply_success(page, job_info=job_info):
+                    break
+                diag_shot = await self._capture_path2_diagnostic(
+                    page, scope, reason=readiness_state, timestamp=timestamp, step=step, q_text=q_text or (last_prompt or "")
+                )
+                return {
+                    "path": "path_2_in_app_questionnaire",
+                    "status": "uncertain" if submitted_in_drawer else "failed",
+                    "uncertain": bool(submitted_in_drawer),
+                    "attempt_state": ATTEMPT_SUBMITTED_UNCONFIRMED if submitted_in_drawer else ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": submitted_in_drawer,
+                    "message": f"Questionnaire did not become ready ({readiness_state}); stopped safely without guessing.",
+                    "questions_answered": answered_questions,
+                    "proof_screenshot": diag_shot,
+                    "dry_run": dry_run,
+                }
 
             if q_text == "":
                 if await self._check_easy_apply_success(page, job_info=job_info):
@@ -2056,8 +2092,174 @@ class NaukriAutoApplyEngine:
             pass
         return shot_path
 
+    @staticmethod
+    def _is_typing_dots_text(txt: str) -> bool:
+        cleaned = (txt or "").strip()
+        return bool(cleaned) and bool(re.fullmatch(r"[\u2022\u00b7.\u2026\s]{2,16}", cleaned))
+
+    @classmethod
+    def _is_non_question_intro_text(cls, txt: str) -> bool:
+        """Return True for welcome/profile-update intro banners, preserving genuine profile questions."""
+        cleaned = " ".join((txt or "").strip().split())
+        if not cleaned or cls._is_typing_dots_text(cleaned):
+            return True
+        if "?" in cleaned:
+            return False
+        low = cleaned.lower()
+        question_cues = (
+            "how many", "how much", "what is", "what's", "which ", "when ", "where ",
+            "are you", "do you", "have you", "can you", "will you", "would you",
+            "years of", "total experience", "notice period", "expected ctc", "current ctc", "salary",
+            "relocate", "residing", "enter ", "select ", "choose ", "specify ",
+        )
+        if any(cue in low for cue in question_cues):
+            return False
+        intro_phrases = (
+            "we request you to take",
+            "couple of minutes to update your profile",
+            "this helps us to recommend better jobs",
+            "updated profile receives higher recruiter actions",
+            "please answer a few questions",
+            "please answer the following questions",
+            "thank you for showing interest",
+            "thank you for applying",
+        )
+        if any(p in low for p in intro_phrases):
+            return True
+        if re.match(r"^(hi|hello|hey)\b", low) and len(low) <= 120:
+            return True
+        return False
+
+    async def _has_visible_typing_indicator(self, scope) -> bool:
+        """Return True if a chatbot typing animation or dot-bubble is visible in scope."""
+        try:
+            res = await scope.evaluate(
+                """sc => {
+                    const root = (sc && typeof sc.querySelectorAll === 'function') ? sc : document;
+                    const sels = ".botTyping, [class*='botTyping'], [class*='typing-indicator'], [class*='typingIndicator'], [class*='typingDots'], [class*='typing-dots'], [aria-label*='typing' i], [data-testid*='typing' i]";
+                    for (const el of root.querySelectorAll(sels)) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none') {
+                            return true;
+                        }
+                    }
+                    for (const el of root.querySelectorAll(".botMsg, div[class*='botMsg'], .bot-msg, .msg")) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        const t = (el.innerText || '').trim();
+                        if (t && /^[•·.\\u2026\\s]{2,16}$/.test(t)) return true;
+                    }
+                    return false;
+                }"""
+            )
+            return res is True
+        except Exception as exc:
+            if self._is_context_loss_error(exc):
+                raise
+            return False
+
+    async def _has_actionable_question_controls(self, scope) -> bool:
+        """Return True if scope contains at least one visible input/selection control."""
+        sels = (
+            "input:not([type='hidden']), textarea, select, [role='radio'], [role='checkbox'], "
+            "[role='textbox'], [contenteditable='true'], .options-wrap button, .quick-reply-btn, "
+            "label.ssrc__label, label.radio-label"
+        )
+        try:
+            eval_fn = getattr(scope, "evaluate", None)
+            if callable(eval_fn):
+                res = await eval_fn(
+                    """(sc, sels) => {
+                        const root = (sc && typeof sc.querySelectorAll === 'function') ? sc : document;
+                        for (const el of root.querySelectorAll(sels)) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none') {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    sels,
+                )
+                if res is True:
+                    return True
+                if res is False:
+                    return False
+        except Exception as exc:
+            if self._is_context_loss_error(exc):
+                raise
+        # Fallback for lightweight mock scopes without DOM getBoundingClientRect
+        try:
+            for sel in (
+                "input", "textarea", "select", "input[type='checkbox']", "input[type='radio']",
+                "[contenteditable='true']", "label.ssrc__label", "label.radio-label",
+                ".options-wrap button", ".quick-reply-btn", ".chip",
+            ):
+                for el in await scope.query_selector_all(sel):
+                    if await el.is_visible():
+                        return True
+            q_one = getattr(scope, "query_selector", None)
+            if callable(q_one):
+                for sel in ("input", "textarea", "select", "[contenteditable='true']"):
+                    if await q_one(sel) is not None:
+                        return True
+        except Exception as exc:
+            if self._is_context_loss_error(exc):
+                raise
+        return False
+
+    async def _wait_for_questionnaire_step_ready(
+        self,
+        page: Page,
+        *,
+        step: int,
+        saw_drawer_initially: bool,
+        job_info: Optional[Dict[str, Any]] = None,
+        timeout_s: float = 8.0,
+        poll_s: float = 0.15,
+    ) -> Tuple[str, Any, str]:
+        """Wait boundedly for typing indicators to settle and a stable actionable question + controls to appear."""
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
+        stable_prompt: Optional[str] = None
+        last_typing = False
+        last_q = ""
+        last_controls = False
+        last_drawer = None
+
+        while True:
+            if is_shutting_down():
+                return "shutdown", None, ""
+            try:
+                modal_container = await self._resolve_active_drawer(page)
+                last_drawer = modal_container
+                if step > 0 and saw_drawer_initially and modal_container is None:
+                    return "drawer_gone", None, ""
+                scope = modal_container or page
+                last_typing = await self._has_visible_typing_indicator(scope)
+                last_q = await self._get_current_question_text(scope)
+                last_controls = await self._has_actionable_question_controls(scope)
+            except Exception as exc:
+                if self._is_context_loss_error(exc):
+                    return "context_lost", None, ""
+                raise
+
+            if (not last_typing) and bool(last_q) and last_controls:
+                if stable_prompt == last_q:
+                    return "ready", modal_container, last_q
+                stable_prompt = last_q
+            else:
+                stable_prompt = None
+
+            if time.monotonic() >= deadline:
+                if last_typing:
+                    return "timeout_typing", last_drawer, last_q
+                if not last_q:
+                    return "timeout_intro_only", last_drawer, ""
+                return "timeout_no_controls", last_drawer, last_q
+            await asyncio.sleep(poll_s)
+
     async def _get_current_question_text(self, scope) -> str:
-        """Extract the text of the latest question asked by the Naukri chatbot/modal."""
+        """Extract the text of the latest genuine question asked by the Naukri chatbot/modal."""
         selectors = [
             ".botMsg.msg span",
             ".botMsg.msg",
@@ -2083,7 +2285,12 @@ class NaukriAutoApplyEngine:
                 for el in reversed(elements):
                     if await el.is_visible():
                         txt = (await el.inner_text()).strip()
-                        if txt and len(txt) > 3 and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save"]):
+                        if (
+                            txt
+                            and len(txt) > 3
+                            and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save"])
+                            and not self._is_non_question_intro_text(txt)
+                        ):
                             return txt
             except Exception as exc:
                 if self._is_context_loss_error(exc):
@@ -2096,14 +2303,19 @@ class NaukriAutoApplyEngine:
             for el in reversed(labels):
                 if await el.is_visible():
                     txt = (await el.inner_text()).strip()
-                    if txt and len(txt) > 5 and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save", "skip"]):
+                    if (
+                        txt
+                        and len(txt) > 5
+                        and not any(txt.lower().startswith(x) for x in ["posted:", "openings:", "applicants:", "apply", "save", "skip"])
+                        and not self._is_non_question_intro_text(txt)
+                    ):
                         return txt
         except Exception as exc:
             if self._is_context_loss_error(exc):
                 return ""
             pass
 
-        return "Screening Question"
+        return ""
 
     # =========================================================================
     # PATH 3: EXTERNAL COMPANY SITE / ATS REDIRECTION & AUTO-LOGIN

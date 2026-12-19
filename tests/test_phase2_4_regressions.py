@@ -4167,6 +4167,206 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(r_batch.json()["portal_results"]["cutshort"]["status"], "disabled_on_hold")
         self.assertEqual(r_batch.json()["jobs_targeted"], 0)
 
+    def test_71_phase244_12_chatbot_readiness_intro_and_typing(self):
+        """Real-browser test: wait for typing indicator to clear, skip intro bubbles, and answer genuine profile question."""
+        from playwright.async_api import async_playwright
+        from src.core.profile_repository import ProfileRepository
+        ProfileRepository().add_qa_answer("How many years of experience do you have in C#?", "2 years")
+        eng = NaukriAutoApplyEngine(headless=True)
+        self.assertTrue(eng._is_non_question_intro_text("Hi Candidate! we request you to take a couple of minutes to update your profile."))
+        self.assertTrue(eng._is_non_question_intro_text("This helps us to recommend better jobs for you and an updated profile receives higher recruiter actions."))
+        self.assertFalse(eng._is_non_question_intro_text("Update your current notice period"))
+        self.assertFalse(eng._is_non_question_intro_text("How many years of experience do you have in C#?"))
+
+        html_doc = """<!doctype html><html><body>
+        <div class="chatbot_Drawer">
+          <div class="botMsg msg"><span>Hi Candidate! we request you to take a couple of minutes to update your profile.</span></div>
+          <div class="botMsg msg"><span>This helps us to recommend better jobs for you and an updated profile receives higher recruiter actions.</span></div>
+          <div class="botMsg msg botTyping" id="dots"><span>••••</span></div>
+          <input id="ans" type="text" placeholder="e.g: 1 year" />
+          <button id="saveBtn" disabled>Save</button>
+        </div>
+        <script>
+          const ans = document.getElementById('ans');
+          const saveBtn = document.getElementById('saveBtn');
+          ans.addEventListener('input', () => { saveBtn.disabled = !ans.value.trim(); });
+          saveBtn.addEventListener('click', () => {
+            document.querySelector('.chatbot_Drawer').remove();
+            const ok = document.createElement('div');
+            ok.className = 'apply-message';
+            ok.innerText = 'Applied successfully';
+            document.body.appendChild(ok);
+          });
+          setTimeout(() => {
+            const dots = document.getElementById('dots');
+            if (dots) dots.remove();
+            const q = document.createElement('div');
+            q.className = 'botMsg msg';
+            q.innerHTML = '<span>How many years of experience do you have in C#?</span>';
+            document.querySelector('.chatbot_Drawer').insertBefore(q, ans);
+          }, 900);
+        </script>
+        </body></html>"""
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+                await pg.route("https://www.naukri.com/**", lambda r: r.fulfill(status=200, content_type="text/html", body=html_doc))
+                await pg.goto("https://www.naukri.com/job-listings-software-developer-141226016227")
+                res = await eng._execute_path_2_questionnaire(
+                    pg, dry_run=False, is_dubai=False, timestamp="t71",
+                    job_info={"job_id": "141226016227", "title": "Software developer", "company": "Persistent", "url": "https://www.naukri.com/job-listings-software-developer-141226016227"},
+                )
+                self.assertEqual(res["status"], "applied", res)
+                self.assertEqual(res["questions_answered"][0]["question"], "How many years of experience do you have in C#?")
+                await b.close()
+
+        asyncio.run(_run())
+
+    def test_72_phase244_12_readiness_timeout_and_drawer_replacement(self):
+        """Real-browser test: bounded timeout on intro-only/typing-stuck drawer and safe re-resolution on drawer replacement."""
+        from playwright.async_api import async_playwright
+        from src.core.profile_repository import ProfileRepository
+        ProfileRepository().add_qa_answer("Are you currently residing in Pune?", "Yes")
+        eng = NaukriAutoApplyEngine(headless=True)
+
+        intro_only_html = """<!doctype html><html><body>
+        <div class="chatbot_Drawer">
+          <div class="botMsg msg"><span>Hi Candidate! we request you to take a couple of minutes to update your profile.</span></div>
+          <div class="botMsg msg"><span>This helps us to recommend better jobs for you and an updated profile receives higher recruiter actions.</span></div>
+          <div class="botMsg msg botTyping"><span>••••</span></div>
+          <input type="text" placeholder="e.g: 1 year" />
+          <button disabled>Save</button>
+        </div></body></html>"""
+
+        replace_html = """<!doctype html><html><body>
+        <div class="chatbot_Drawer" id="d1">
+          <div class="botMsg msg"><span>Hi Candidate! we request you to take a couple of minutes to update your profile.</span></div>
+          <div class="botMsg msg botTyping"><span>••••</span></div>
+          <input type="text" />
+        </div>
+        <script>
+          setTimeout(() => {
+            const d1 = document.getElementById('d1');
+            if (d1) d1.remove();
+            const d2 = document.createElement('div');
+            d2.className = 'chatbot_Drawer';
+            d2.innerHTML = `
+              <div class="botMsg msg"><span>Are you currently residing in Pune?</span></div>
+              <label class="ssrc__label"><input type="radio" name="pune" value="Yes" />Yes</label>
+              <label class="ssrc__label"><input type="radio" name="pune" value="No" />No</label>
+              <button id="save2">Save</button>`;
+            document.body.appendChild(d2);
+            document.getElementById('save2').addEventListener('click', () => {
+              d2.remove();
+              const ok = document.createElement('div');
+              ok.className = 'apply-message';
+              ok.innerText = 'Applied successfully';
+              document.body.appendChild(ok);
+            });
+          }, 700);
+        </script></body></html>"""
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+                await pg.route("https://www.naukri.com/intro-stuck", lambda r: r.fulfill(status=200, content_type="text/html", body=intro_only_html))
+                await pg.route("https://www.naukri.com/replace-drawer", lambda r: r.fulfill(status=200, content_type="text/html", body=replace_html))
+
+                # 1. Timeout on typing/intro-only never guesses or submits
+                await pg.goto("https://www.naukri.com/intro-stuck")
+                orig_wait = eng._wait_for_questionnaire_step_ready
+                async def _fast_timeout(page_arg, **kwargs):
+                    kwargs["timeout_s"] = 0.6
+                    return await orig_wait(page_arg, **kwargs)
+                with patch.object(eng, "_wait_for_questionnaire_step_ready", side_effect=_fast_timeout):
+                    res_to = await eng._execute_path_2_questionnaire(pg, dry_run=False, is_dubai=False, timestamp="t72_to", job_info={"job_id": "141226016227"})
+                self.assertEqual(res_to["status"], "failed")
+                self.assertFalse(res_to["clicked_apply"])
+                self.assertIn("timeout_typing", res_to["message"])
+                self.assertTrue(res_to.get("proof_screenshot"))
+
+                # 2. Drawer replacement re-resolves new drawer and completes
+                await pg.goto("https://www.naukri.com/replace-drawer")
+                res_rep = await eng._execute_path_2_questionnaire(
+                    pg, dry_run=False, is_dubai=False, timestamp="t72_rep",
+                    job_info={"job_id": "141226016227", "title": "Software developer", "company": "Persistent", "url": "https://www.naukri.com/replace-drawer"},
+                )
+                self.assertEqual(res_rep["status"], "applied", res_rep)
+                self.assertEqual(res_rep["questions_answered"][0]["question"], "Are you currently residing in Pune?")
+                await b.close()
+
+        asyncio.run(_run())
+
+    def test_73_phase244_12_adversarial_stale_prompt_and_typing_selector(self):
+        """Adversarial real-browser test: multi-step delayed transition, typing-box wrapper non-interference, and imperative cues."""
+        from playwright.async_api import async_playwright
+        from src.core.profile_repository import ProfileRepository
+        ProfileRepository().add_qa_answer("Are you currently residing in Pune?", "Yes")
+        ProfileRepository().add_qa_answer("Update your total experience", "2 years")
+        eng = NaukriAutoApplyEngine(headless=True)
+        self.assertFalse(eng._is_non_question_intro_text("Update your total experience"))
+
+        multi_step_html = """<!doctype html><html><body>
+        <div class="chatbot_Drawer">
+          <div class="botMsg msg"><span>Hi Candidate! we request you to take a couple of minutes to update your profile.</span></div>
+          <div class="botMsg msg" id="q1"><span>Are you currently residing in Pune?</span></div>
+          <div id="controls1">
+            <label class="ssrc__label"><input type="radio" name="pune" value="Yes" />Yes</label>
+            <label class="ssrc__label"><input type="radio" name="pune" value="No" />No</label>
+          </div>
+          <div class="typing-box" style="display:block"><input id="txt2" type="text" style="display:none" /></div>
+          <button id="saveBtn">Save</button>
+        </div>
+        <script>
+          let step = 1;
+          document.getElementById('saveBtn').addEventListener('click', () => {
+            if (step === 1) {
+              step = 2;
+              document.getElementById('controls1').style.display = 'none';
+              const ind = document.createElement('div');
+              ind.className = 'typing-indicator';
+              ind.innerText = '....';
+              document.querySelector('.chatbot_Drawer').appendChild(ind);
+              setTimeout(() => {
+                ind.remove();
+                const q2 = document.createElement('div');
+                q2.className = 'botMsg msg';
+                q2.innerHTML = '<span>Update your total experience</span>';
+                document.querySelector('.chatbot_Drawer').appendChild(q2);
+                document.getElementById('txt2').style.display = 'inline-block';
+              }, 600);
+            } else {
+              document.querySelector('.chatbot_Drawer').remove();
+              const ok = document.createElement('div');
+              ok.className = 'apply-message';
+              ok.innerText = 'Applied successfully';
+              document.body.appendChild(ok);
+            }
+          });
+        </script></body></html>"""
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                pg = await b.new_page()
+                await pg.route("https://www.naukri.com/**", lambda r: r.fulfill(status=200, content_type="text/html", body=multi_step_html))
+                await pg.goto("https://www.naukri.com/job-listings-multi-141226016227")
+                res = await eng._execute_path_2_questionnaire(
+                    pg, dry_run=False, is_dubai=False, timestamp="t73",
+                    job_info={"job_id": "141226016227", "title": "Software developer", "company": "Persistent", "url": "https://www.naukri.com/job-listings-multi-141226016227"},
+                )
+                self.assertEqual(res["status"], "applied", res)
+                self.assertEqual([q["question"] for q in res["questions_answered"]], [
+                    "Are you currently residing in Pune?",
+                    "Update your total experience",
+                ])
+                await b.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
