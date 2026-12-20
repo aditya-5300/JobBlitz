@@ -199,6 +199,7 @@ class NaukriJobScraper:
         exp_text: str,
         profile: Dict[str, Any],
         target_location: str = "",
+        strict_experience: bool = True,
     ) -> tuple[bool, str]:
         """Filter out jobs whose minimum experience or onsite location conflicts with the candidate profile."""
         # 1. Experience check: skip roles requiring >2 years more than candidate's experience
@@ -220,7 +221,8 @@ class NaukriJobScraper:
                 m = re.search(r"(\d+)\s*[-–to]+\s*\d+", exp_text or "") or re.search(r"(\d+)\s*\+?\s*yr", (exp_text or "").lower())
                 if m:
                     min_req = int(m.group(1))
-                    if min_req > cand_years + 2:
+                    max_allowed = cand_years if strict_experience else (cand_years + 2)
+                    if min_req > max_allowed:
                         return False, f"Requires {min_req}+ yrs (profile: {cand_years:g} yrs)"
             except (ValueError, TypeError):
                 pass
@@ -742,6 +744,9 @@ class NaukriJobScraper:
             },
         )
 
+        direct_only_opt = kwargs.pop("direct_only", None)
+        direct_only = (not dry_run) if direct_only_opt is None else bool(direct_only_opt)
+
         # Revalidate and rank candidate jobs from BOTH existing SQLite backlog and newly discovered jobs
         queued_rows = list_queue_items(uid, statuses=("queued",))
         backlog_candidates: List[Dict[str, Any]] = []
@@ -768,6 +773,10 @@ class NaukriJobScraper:
             # 4. Current location & experience revalidation (workflow target_location mismatches stay queued)
             loc_text = str(cand.get("location") or "")
             exp_text = str(cand.get("experience") or "")
+            if not exp_text:
+                m_url_exp = re.search(r"(\d+)-to-(\d+)-years", str(cand.get("url") or "").lower())
+                if m_url_exp:
+                    exp_text = f"{m_url_exp.group(1)}-{m_url_exp.group(2)} Yrs"
             if loc_text or exp_text:
                 is_rel, skip_reason = self._is_job_relevant(
                     loc_text, exp_text, profile, target_location=target_location
@@ -855,7 +864,7 @@ class NaukriJobScraper:
         )
 
         apply_queue = backlog_candidates[:max_jobs_to_apply]
-        apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run)
+        apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run, allow_external_ats=(not direct_only))
 
         async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
             return await apply_engine.apply_to_job(

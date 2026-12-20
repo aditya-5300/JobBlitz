@@ -29,9 +29,10 @@ class NaukriAutoApplyEngine:
       - Path 3: External Company Site / ATS Redirection with Auto-Login
     """
 
-    def __init__(self, headless: Optional[bool] = None, dry_run: bool = True):
+    def __init__(self, headless: Optional[bool] = None, dry_run: bool = True, allow_external_ats: bool = True):
         self.headless = settings.HEADLESS if headless is None else headless
         self.dry_run = dry_run
+        self.allow_external_ats = allow_external_ats
         self.profile_repo = ProfileRepository()
         self.profile = self.profile_repo.load()
         self.pending_mgr = PendingQuestionsManager()
@@ -92,10 +93,12 @@ class NaukriAutoApplyEngine:
         dry_run: Optional[bool] = None,
         excluded_companies: Optional[List[str]] = None,
         job_info: Optional[Dict[str, Any]] = None,
+        allow_external_ats: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Execute full auto-apply pipeline for a specific Naukri job listing."""
         passed_job_info = dict(job_info or {})
         is_dry_run = self.dry_run if dry_run is None else dry_run
+        effective_allow_external = self.allow_external_ats if allow_external_ats is None else allow_external_ats
         is_dubai = "dubai" in location.lower() or "uae" in location.lower()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -382,9 +385,29 @@ class NaukriAutoApplyEngine:
                 "attempt_started_at": datetime.now(timezone.utc).isoformat(),
             }
 
+            def _restricted_external_result(detail: str) -> Dict[str, Any]:
+                return {
+                    "job_url": job_url,
+                    "location": location,
+                    "dry_run": is_dry_run,
+                    "timestamp": timestamp,
+                    "path": "external_ats_restricted",
+                    "status": "skipped",
+                    "error_type": "external_ats_restricted",
+                    "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": False,
+                    "message": detail,
+                    "proof_screenshot": None,
+                }
+
             # 2. Check if this is an external redirect directly or via button
             is_external_button = await self._is_external_apply_button(page)
             if is_external_button:
+                if not effective_allow_external:
+                    logger.info("[NAUKRI-DIRECT-ONLY] Skipping external company-site/ATS job before click/redirect.")
+                    return _restricted_external_result(
+                        "Skipped: External ATS / company-site application restricted in direct-only automated mode."
+                    )
                 logger.info("Detected External Apply (Path 3) trigger button on Naukri. Clicking to navigate...")
                 popup_page_task = asyncio.create_task(self._wait_for_popup(context, timeout=8))
                 external_btn = await self._locate_apply_button(page)
@@ -440,6 +463,15 @@ class NaukriAutoApplyEngine:
                     except Exception:
                         popup_page = None
                     if popup_page:
+                        if not effective_allow_external:
+                            try:
+                                await popup_page.close()
+                            except Exception:
+                                pass
+                            logger.info("[NAUKRI-DIRECT-ONLY] Skipping unexpected external ATS popup before Path 3.")
+                            return _restricted_external_result(
+                                "Skipped: External ATS popup restricted in direct-only automated mode."
+                            )
                         logger.info("Apply button opened external portal popup. Switching to Path 3.")
                         result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
                         return await self._execute_path_3_external(
@@ -450,6 +482,11 @@ class NaukriAutoApplyEngine:
                 if current_url and "naukri.com" not in current_url:
                     if not popup_page_task.done():
                         popup_page_task.cancel()
+                    if not effective_allow_external:
+                        logger.info(f"[NAUKRI-DIRECT-ONLY] Skipping external ATS redirect ({current_url}) before Path 3.")
+                        return _restricted_external_result(
+                            "Skipped: External ATS redirect restricted in direct-only automated mode."
+                        )
                     logger.info(f"Page navigated to external ATS ({current_url}). Switching to Path 3.")
                     result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
                     return await self._execute_path_3_external(
@@ -509,6 +546,15 @@ class NaukriAutoApplyEngine:
                 try:
                     popup_page = popup_page_task.result()
                     if popup_page:
+                        if not effective_allow_external:
+                            try:
+                                await popup_page.close()
+                            except Exception:
+                                pass
+                            logger.info("[NAUKRI-DIRECT-ONLY] Skipping unexpected external ATS popup before Path 3.")
+                            return _restricted_external_result(
+                                "Skipped: External ATS popup restricted in direct-only automated mode."
+                            )
                         logger.info("Apply button opened external portal popup. Switching to Path 3.")
                         result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
                         return await self._execute_path_3_external(

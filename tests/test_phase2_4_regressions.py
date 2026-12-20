@@ -4914,6 +4914,122 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_77_phase244_15_direct_only_guard_and_strict_eligibility(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
+        from src.automation.naukri_scraper import NaukriJobScraper
+        from src.automation.submission_state import ATTEMPT_PRE_SUBMISSION
+
+        # 1. Strict experience & location eligibility
+        prof_2y = {"experience": {"total_years": 2}, "personal": {"current_location": "Pune"}}
+        ok_3y, msg_3y = NaukriJobScraper._is_job_relevant("Pune", "3-8 Yrs", prof_2y, target_location="Pune")
+        self.assertFalse(ok_3y)
+        self.assertIn("3+ yrs", msg_3y)
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Pune", "2-5 Yrs", prof_2y, target_location="Pune")[0])
+        self.assertTrue(NaukriJobScraper._is_job_relevant("Pune", "1-3 Yrs", prof_2y, target_location="Pune")[0])
+        self.assertFalse(NaukriJobScraper._is_job_relevant("Hybrid - Bengaluru", "2-5 Yrs", prof_2y, target_location="Pune")[0])
+
+        html_ext = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="External Corp">External Corp</a></div>
+        <button id="company-site-button" onclick="window.__ext_clicked=true;">Apply on company site</button>
+        </body></html>"""
+
+        html_redirect = """<!doctype html><html><body>
+        <h1 class="jd-header-title">Software Engineer</h1>
+        <div class="jd-header-comp-name"><a title="External Corp">External Corp</a></div>
+        <button id="apply-button" onclick="window.open('https://ats.example.test/apply', '_blank');">Apply</button>
+        </body></html>"""
+
+        async def _run():
+            class _LiveBF:
+                def __init__(self, pg):
+                    self._pg = pg
+                    self.context = pg.context
+                async def init_session(self):
+                    return self._pg.context, self._pg
+                async def human_delay(self, *a, **k):
+                    return None
+                async def close(self):
+                    return None
+
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                ctx = await b.new_context()
+
+                async def _handle_route(route):
+                    u = route.request.url
+                    if "111226990001" in u:
+                        await route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_ext)
+                    elif "111226990002" in u:
+                        await route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_redirect)
+                    else:
+                        await route.fulfill(status=200, content_type="text/html; charset=utf-8", body="<html><body>external</body></html>")
+
+                await ctx.route("**/*", _handle_route)
+                page = await ctx.new_page()
+
+                # A. Direct-only engine skips #company-site-button before click/redirect/Path 3
+                eng_direct = NaukriAutoApplyEngine(headless=True, dry_run=False, allow_external_ats=False)
+                url_ext = "https://www.naukri.com/job-listings-software-engineer-external-corp-111226990001"
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(eng_direct, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng_direct, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng_direct, "_execute_path_3_external", new=AsyncMock()) as m_p3,
+                ):
+                    res_ext = await eng_direct.apply_to_job(
+                        url_ext, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "111226990001", "title": "Software Engineer", "company": "External Corp"},
+                    )
+                self.assertEqual(res_ext["status"], "skipped", res_ext)
+                self.assertEqual(res_ext.get("error_type"), "external_ats_restricted", res_ext)
+                self.assertEqual(res_ext.get("attempt_state"), ATTEMPT_PRE_SUBMISSION, res_ext)
+                self.assertFalse(res_ext.get("clicked_apply"), res_ext)
+                self.assertFalse(bool(await page.evaluate("() => window.__ext_clicked === true")))
+                m_p3.assert_not_awaited()
+
+                # B. Direct-only engine blocks unexpected external popup before Path 3
+                url_red = "https://www.naukri.com/job-listings-software-engineer-external-corp-111226990002"
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(eng_direct, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng_direct, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng_direct, "_execute_path_3_external", new=AsyncMock()) as m_p3_pop,
+                ):
+                    res_red = await eng_direct.apply_to_job(
+                        url_red, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "111226990002", "title": "Software Engineer", "company": "External Corp"},
+                    )
+                self.assertEqual(res_red["status"], "skipped", res_red)
+                self.assertEqual(res_red.get("error_type"), "external_ats_restricted", res_red)
+                self.assertEqual(res_red.get("attempt_state"), ATTEMPT_PRE_SUBMISSION, res_red)
+                m_p3_pop.assert_not_awaited()
+
+                # C. Manual Apply compatibility preserved (default allow_external_ats=True)
+                eng_manual = NaukriAutoApplyEngine(headless=True, dry_run=False)
+                with (
+                    patch("src.automation.naukri_apply_engine.BrowserFactory", return_value=_LiveBF(page)),
+                    patch.object(NaukriJobScraper, "check_session_health", return_value={"healthy": True}),
+                    patch.object(eng_manual, "check_page_authenticated", return_value={"healthy": True}),
+                    patch.object(eng_manual, "_detect_daily_quota_limit", return_value=None),
+                    patch.object(eng_manual, "_execute_path_3_external", new=AsyncMock(return_value={"status": "failed", "path": "path_3_external_ats", "attempt_state": ATTEMPT_PRE_SUBMISSION})) as m_p3_man,
+                ):
+                    res_man = await eng_manual.apply_to_job(
+                        url_ext, location="Pune", dry_run=False,
+                        excluded_companies=[], job_info={"job_id": "111226990001", "title": "Software Engineer", "company": "External Corp"},
+                    )
+                self.assertEqual(res_man["path"], "path_3_external_ats")
+                m_p3_man.assert_awaited_once()
+
+                await b.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
