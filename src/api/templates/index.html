@@ -872,6 +872,7 @@
                             </div>
                             <div class="p-2 rounded bg-slate-900 border border-slate-800">
                                 <span class="text-slate-500 block">Applications Processed:</span>
+                                <span id="attempt-summary" class="block text-xs text-slate-400"></span>
                                 <span id="stat-applied-count" class="font-bold text-emerald-400 text-sm">0</span>
                             </div>
                             <div class="p-2 rounded bg-slate-900 border border-slate-800">
@@ -2893,6 +2894,13 @@
                         document.getElementById('stat-excluded-count').innerText = data.excluded_companies_skipped || 0;
                     }
                     document.getElementById('stat-applied-count').innerText = data.jobs_targeted || 0;
+                    const counts = data.attempt_summary;
+                    document.getElementById('attempt-summary').textContent = counts ? [
+                        'Inspected ' + counts.inspected, 'Attempted ' + counts.attempted,
+                        'Applied ' + counts.applied, 'Pending ' + counts.pending,
+                        'Uncertain ' + counts.uncertain, 'Failed ' + counts.failed,
+                        ...Object.entries(counts.skipped_by_reason).map(([reason, n]) => 'Skipped ' + reason.replaceAll('_', ' ') + ' ' + n)
+                    ].join(' · ') : '';
                     document.getElementById('stat-ledger-count').innerText = data.total_ledger_count || 0;
 
                     const executed = data.applications_executed || [];

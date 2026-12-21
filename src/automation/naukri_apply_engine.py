@@ -394,6 +394,9 @@ class NaukriAutoApplyEngine:
                     "path": "external_ats_restricted",
                     "status": "skipped",
                     "error_type": "external_ats_restricted",
+                    # A blocked redirect may follow a real Naukri click even though
+                    # no external application was submitted.
+                    "apply_click_started": bool(result.get("clicked_apply")),
                     "attempt_state": ATTEMPT_PRE_SUBMISSION,
                     "clicked_apply": False,
                     "message": detail,
@@ -513,9 +516,11 @@ class NaukriAutoApplyEngine:
                         popup_page_task.cancel()
                     logger.info("Detected In-App Questionnaire / Chatbot Modal. Executing Path 2...")
                     result["attempt_state"] = advance_attempt_state(result.get("attempt_state"), ATTEMPT_UNKNOWN)
-                    return await self._execute_path_2_questionnaire(
+                    questionnaire = await self._execute_path_2_questionnaire(
                         page, is_dubai=is_dubai, dry_run=is_dry_run, timestamp=timestamp, job_info=job_info
                     )
+                    # Drawer-level clicked_apply refers to the final submit, not the opening click.
+                    return {**questionnaire, "apply_click_started": True}
 
                 quota_msg = await self._detect_daily_quota_limit(page)
                 if quota_msg:

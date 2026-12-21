@@ -1,4 +1,5 @@
 """Transactional SQLite/SQLAlchemy store for applications, job queue leases, pending questions, and cron state."""
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -228,15 +229,18 @@ def upsert_application(
     entry: Dict[str, Any],
     portal: str = "naukri",
     require_existing: bool = False,
+    *,
+    session=None,
 ) -> bool:
-    """Atomically insert/update an application record, separating dry-run and live states."""
-    ensure_user_migrated(uid)
+    """Use the caller's lease transaction when provided, otherwise open a new one."""
+    if session is None:
+        ensure_user_migrated(uid)
     entry_dry = bool(entry.get("dry_run", True))
     entry_status = str(entry.get("status", "failed"))[:32]
     entry_uncertain = bool(entry.get("uncertain", False)) or entry_status == "uncertain"
     is_confirmed_live_write = (not entry_dry) and (entry_status in ("applied", "submitted")) and (not entry_uncertain)
 
-    with get_session(immediate=True) as s:
+    with (nullcontext(session) if session is not None else get_session(immediate=True)) as s:
         rec = s.execute(
             select(ApplicationRecord).where(
                 ApplicationRecord.user_id == uid,
@@ -508,6 +512,23 @@ def _effective_queue_priority(item: JobQueueItem, now: datetime) -> Tuple[int, f
     return (int(item.priority or 0) + aging_bonus, -created.timestamp(), -int(item.id or 0))
 
 
+def _protected_live_candidate(s, uid, job_id, app):
+    """Recheck live exclusions under the same write lock as enqueue or claim."""
+    if app is not None and not app.dry_run:
+        if app.status not in ("failed", "error") or app.retry_count >= 3:
+            return True
+        if (app.extra_json or {}).get("attempt_state") in ("submission_attempted", "submitted_unverified", "unknown"):
+            return True
+    if s.scalar(select(PendingQuestionRecord.id).where(
+        PendingQuestionRecord.user_id == uid, PendingQuestionRecord.job_id == job_id
+    ).limit(1)) is not None:
+        return True
+    return s.scalar(select(JobQueueItem.id).where(
+        JobQueueItem.user_id == uid, JobQueueItem.job_id == job_id,
+        JobQueueItem.status == "uncertain",
+    ).limit(1)) is not None
+
+
 def _enqueue_one_in_session(
     s,
     uid: str,
@@ -519,6 +540,7 @@ def _enqueue_one_in_session(
     dry_run: Optional[bool],
     backlog_cap: int,
     allow_live_promotion: bool = False,
+    protect_live: bool = False,
 ) -> Dict[str, Any]:
     """Transactionally enqueue one job with mode separation, COUNT/LIMIT capacity control, and deferred preservation."""
     job_payload = dict(payload or {})
@@ -533,6 +555,9 @@ def _enqueue_one_in_session(
     ).scalar_one_or_none()
     if _is_blocking_app_record(app_row, dry_run=effective_dry):
         return {"enqueued": False, "reason": "already_applied_or_uncertain"}
+
+    if protect_live and _protected_live_candidate(s, uid, job_id, app_row):
+        return {"enqueued": False, "reason": "protected_live_record"}
 
     # Partial unique index uq_job_queue_active_user_job backs active queued/leased claims.
     active_q = s.execute(
@@ -732,6 +757,7 @@ def enqueue_jobs_bulk(
                 dry_run=dry_run,
                 backlog_cap=backlog_cap,
                 allow_live_promotion=allow_live_promotion,
+                protect_live=portal == "naukri" and not dry_run,
             )
             if res.get("enqueued"):
                 enqueued_count += 1
@@ -1005,6 +1031,7 @@ def claim_specific_job(
     payload: Optional[Dict[str, Any]] = None,
     dry_run: Optional[bool] = None,
     allow_live_promotion: bool = False,
+    require_queued: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim a specific job_id without blocking other jobs, enforcing mode separation."""
     ensure_user_migrated(uid)
@@ -1032,6 +1059,13 @@ def claim_specific_job(
                 JobQueueItem.status.in_(("queued", "leased")),
             )
         ).scalar_one_or_none()
+        if require_queued:
+            # A concurrent cycle can finish or defer work after discovery. Never
+            # create a replacement lease from that stale candidate snapshot.
+            if active is None or active.status != "queued" or active.portal != portal:
+                return None
+            if _protected_live_candidate(s, uid, job_id, app_row):
+                return None
         if active is not None:
             if active.status == "leased" and active.lease_owner != worker_id:
                 return None
@@ -1249,6 +1283,7 @@ def complete_job_lease(
     requeue_on_shutdown: bool = False,
     path: Optional[str] = None,
     attempt_state: Optional[str] = None,
+    application_entry: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Release a job-level lease after verifying active ownership (rejects stale workers)."""
     now = utc_now()
@@ -1262,6 +1297,11 @@ def complete_job_lease(
         if exp is not None and exp <= now and final_status != "uncertain":
             _reclaim_expired_in_session(s, uid=uid)
             return False
+        # No gap between releasing a live lease and recording its outcome.
+        # A completed queue item alone is not evidence of a submission.
+        if application_entry is not None and final_status != "uncertain":
+            if not upsert_application(uid, item.job_id, application_entry, portal=item.portal, session=s):
+                return False
         item.status = final_status
         item.last_error = error_message
         item.lease_owner = None

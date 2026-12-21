@@ -76,14 +76,21 @@ class NaukriJobScraper:
 
     def _record_ledger_entry(self, job_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         """Transactionally record a single job entry in SQLite and export non-authoritative JSON mirror."""
-        from src.automation.apply_cycle_helper import mirror_ledger_entry_best_effort
-        from src.core.db.store import load_applications, upsert_application
+        from src.core.db.store import upsert_application
         from src.core.user_context import user_id
 
         uid = user_id()
         upsert_application(uid, job_id, entry, portal=entry.get("source") or "naukri")
-        mirror_ledger_entry_best_effort(self.APPLIED_LEDGER_PATH, job_id, entry)
-        return load_applications(uid)
+        return self._mirror_recorded_entry(job_id, entry)
+
+    def _mirror_recorded_entry(self, job_id: str, entry: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Live lease completion already committed the authoritative SQLite result."""
+        from src.automation.apply_cycle_helper import mirror_ledger_entry_best_effort
+        from src.core.db.store import load_applications
+
+        ledger = load_applications(get_user_id())
+        mirror_ledger_entry_best_effort(self.APPLIED_LEDGER_PATH, job_id, ledger.get(job_id, entry))
+        return ledger
 
     @staticmethod
     def check_session_health(state_file: Optional[Path] = None) -> Dict[str, Any]:
@@ -694,7 +701,7 @@ class NaukriJobScraper:
             }
 
         # Deduplicate against SQLite ledger (separating dry-run and live states) and company exclusions
-        from src.automation.apply_cycle_helper import execute_leased_apply_cycle, filter_unapplied_jobs
+        from src.automation.apply_cycle_helper import LiveAttemptBudget, execute_leased_apply_cycle, filter_unapplied_jobs
 
         unapplied_jobs, already_applied_count, excluded_skipped_count = filter_unapplied_jobs(
             scraped_jobs,
@@ -851,11 +858,13 @@ class NaukriJobScraper:
         if invalid_queue_updates:
             mark_queue_items_status(uid, invalid_queue_updates)
 
-        # Include any unapplied_jobs not present in list_queue_items (e.g. if store was mocked in unit tests)
-        for job in unapplied_jobs:
-            if job["job_id"] not in seen_candidate_ids:
-                seen_candidate_ids.add(job["job_id"])
-                backlog_candidates.append(job)
+        # Live work must come from the revalidated queue. Never append a stale
+        # scrape after a concurrent claim, deferral or eligibility rejection.
+        if dry_run:
+            for job in unapplied_jobs:
+                if job["job_id"] not in seen_candidate_ids:
+                    seen_candidate_ids.add(job["job_id"])
+                    backlog_candidates.append(job)
 
         logger.info(
             f"Discovery Stats: Scraped {len(scraped_jobs)} fresh jobs (<= {max_age_days}d). "
@@ -863,7 +872,8 @@ class NaukriJobScraper:
             f"Eligible: {len(unapplied_jobs)}. Enqueued: {enqueued_count}. Backlog Candidates: {len(backlog_candidates)}."
         )
 
-        apply_queue = backlog_candidates[:max_jobs_to_apply]
+        budget = None if dry_run else LiveAttemptBudget(max_jobs_to_apply)
+        apply_queue = backlog_candidates if budget else backlog_candidates[:max_jobs_to_apply]
         apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run, allow_external_ats=(not direct_only))
 
         async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -883,10 +893,13 @@ class NaukriJobScraper:
             dry_run=dry_run,
             excluded_companies=excluded_companies,
             apply_fn=_apply_one,
-            record_fn=self._record_ledger_entry,
+            record_fn=self._mirror_recorded_entry if budget else self._record_ledger_entry,
             delay_seconds=4.0,
             portal_label="Naukri",
+            budget=budget,
         )
+        if budget:
+            logger.info(f"[NAUKRI] {source_workflow} attempt summary: {budget.report()}")
 
         quota_after = load_portal_quota_state(uid, "naukri") if not dry_run else {"blocked": False}
         final_status = "quota_blocked" if quota_after.get("blocked") else "cycle_completed"
@@ -901,7 +914,8 @@ class NaukriJobScraper:
             "enqueued_to_backlog": enqueued_count,
             "backlog_saturated": backlog_saturated,
             "expired_from_backlog": expired_in_backlog,
-            "jobs_targeted": len(apply_queue),
+            "jobs_targeted": budget.attempted if budget else len(apply_queue),
+            **({"attempt_summary": budget.report()} if budget else {}),
             "applications_executed": applied_results,
             "total_ledger_count": len(ledger),
             "max_age_days": max_age_days,

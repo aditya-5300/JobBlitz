@@ -3,6 +3,7 @@ from src.core.profile_repository import ProfileRepository
 from src.core.user_context import UserPath
 import asyncio
 import email
+from html import escape
 import json
 import os
 import smtplib
@@ -137,6 +138,7 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None, source_wor
         "portals_run": portals,
         "jobs_scraped": total_scraped,
         "jobs_targeted": total_applied,
+        "attempt_summary": all_results.get("naukri", {}).get("attempt_summary"),
         "already_applied_skipped": total_skipped,
         "excluded_companies_skipped": total_excluded,
         "max_age_days": naukri_max_age,
@@ -431,13 +433,25 @@ class HourlyApplyCron:
         uncertain_cnt = sum(1 for x in executed if bool((x.get("result") or {}).get("uncertain")) or str((x.get("result") or {}).get("status", "")).lower() == "uncertain")
         failed_cnt = sum(1 for x in executed if str((x.get("result") or {}).get("status", "")).lower() in ("failed", "error"))
 
+        summary = cycle_data.get("attempt_summary") or {}
+        attempt_details = ""
+        if summary:
+            applied_cnt, uncertain_cnt, failed_cnt = summary["applied"], summary["uncertain"], summary["failed"]
+            reasons = ", ".join(f"{escape(k)}: {v}" for k, v in summary["skipped_by_reason"].items())
+            attempt_details = (
+                f"<p>Inspected {summary['inspected']} · Attempted {summary['attempted']} · "
+                f"Pending {summary['pending']} · Skipped by reason: {reasons or 'none'}</p>"
+            )
+        inspected = summary.get("inspected", jobs_targeted)
         if raw_status == "quota_blocked" or cycle_data.get("quota_blocked"):
             outcome_label = "Quota-Blocked"
-        elif raw_status in ("shutdown", "interrupted", "cancelled"):
+        elif raw_status in ("shutdown", "interrupted", "cancelled") or summary.get("stop_reason") in (
+            "lease_lost", "interrupted", "shutdown"
+        ):
             outcome_label = "Interrupted"
-        elif raw_status in ("failed", "error", "session_expired") or (jobs_targeted > 0 and applied_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0):
+        elif raw_status in ("failed", "error", "session_expired") or (inspected > 0 and applied_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0):
             outcome_label = "Failed"
-        elif jobs_scraped == 0 and jobs_targeted == 0:
+        elif jobs_scraped == 0 and inspected == 0:
             outcome_label = "Empty"
         else:
             outcome_label = "Completed"
@@ -477,6 +491,7 @@ class HourlyApplyCron:
                     <p style="margin: 5px 0 0; opacity: 0.9; font-size: 13px;">{target_locs} · {target_roles} (&le;{max_age_days}d)</p>
                 </div>
                 <div style="padding: 20px;">
+                    {attempt_details}
                     <div style="display: flex; gap: 10px; margin-bottom: 20px;">
                         <div style="background-color: #0f172a; padding: 12px; border-radius: 8px; flex: 1; text-align: center; border: 1px solid #334155;">
                             <span style="display: block; font-size: 11px; color: #94a3b8;">Fresh Jobs (&le;{max_age_days}d)</span>

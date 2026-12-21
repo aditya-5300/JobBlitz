@@ -4987,6 +4987,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                     )
                 self.assertEqual(res_ext["status"], "skipped", res_ext)
                 self.assertEqual(res_ext.get("error_type"), "external_ats_restricted", res_ext)
+                self.assertFalse(res_ext["apply_click_started"])
                 self.assertEqual(res_ext.get("attempt_state"), ATTEMPT_PRE_SUBMISSION, res_ext)
                 self.assertFalse(res_ext.get("clicked_apply"), res_ext)
                 self.assertFalse(bool(await page.evaluate("() => window.__ext_clicked === true")))
@@ -5005,6 +5006,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                         url_red, location="Pune", dry_run=False,
                         excluded_companies=[], job_info={"job_id": "111226990002", "title": "Software Engineer", "company": "External Corp"},
                     )
+                self.assertTrue(res_red["apply_click_started"])
                 self.assertEqual(res_red["status"], "skipped", res_red)
                 self.assertEqual(res_red.get("error_type"), "external_ats_restricted", res_red)
                 self.assertEqual(res_red.get("attempt_state"), ATTEMPT_PRE_SUBMISSION, res_red)
@@ -5029,6 +5031,141 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
                 await b.close()
 
         asyncio.run(_run())
+
+
+    def _limit_cycle(self, outcomes, limit, workflow="batch_apply"):
+        from src.automation import apply_cycle_helper as helper
+        scraper = NaukriJobScraper(headless=True)
+        jobs = [{"job_id": f"limit_{i}", "priority": 100 - i, "title": "Engineer",
+                 "company": "Fixture", "url": f"https://fixture.invalid/{i}",
+                 "age_days": 1, "location": "Pune", "experience": "1-2 Yrs"}
+                for i in range(len(outcomes))]
+        seen = []
+
+        async def fake_apply(engine, **kw):
+            self.assertFalse(engine.allow_external_ats)
+            jid = kw["job_info"]["job_id"]
+            seen.append(jid)
+            outcome = outcomes[int(jid.split("_")[-1])]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return dict(outcome)
+
+        original = helper.execute_leased_apply_cycle
+
+        async def fast(**kw):
+            return await original(**{**kw, "delay_seconds": 0})
+
+        with (
+            patch.object(scraper, "scrape_recent_jobs", return_value=jobs),
+            patch("src.automation.naukri_scraper.user_keywords", return_value=[]),
+            patch.object(helper, "execute_leased_apply_cycle", new=fast),
+            patch.object(NaukriAutoApplyEngine, "apply_to_job", new=fake_apply),
+        ):
+            result = asyncio.run(scraper.run_autonomous_apply_cycle(
+                max_jobs_to_apply=limit, dry_run=False, source_workflow=workflow,
+                target_location="Pune", excluded_companies=[]))
+        self.assertEqual(result["jobs_targeted"], result["attempt_summary"]["attempted"])
+        self.assertLessEqual(result["jobs_targeted"], limit)
+        self.assertEqual(seen, [f"limit_{i}" for i in range(len(seen))])
+        self.assertEqual(len(seen), result["attempt_summary"]["inspected"])
+        db = load_applications(self.uid)
+        mirror = json.loads(scraper.APPLIED_LEDGER_PATH.read_text(encoding="utf8"))
+        for jid in seen:
+            for key in ("status", "path", "dry_run", "applied_at"):
+                self.assertEqual(db[jid][key], mirror[jid][key], (jid, key))
+        with db_engine.get_engine().connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("PRAGMA integrity_check").scalar(), "ok")
+            self.assertEqual(conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(conn.exec_driver_sql(
+                "SELECT count(*) FROM job_queue WHERE user_id=? AND status='leased'", (self.uid,)).scalar(), 0)
+        return result["attempt_summary"]
+
+    def test_78_live_skips_then_strict_attempt_limit(self):
+        pre = dict(status="skipped", attempt_state="pre_submission", clicked_apply=False)
+        success = dict(status="applied", attempt_state="confirmed", clicked_apply=True, path="path_1_easy_apply")
+        reasons = ["external_ats_restricted", "already_applied", "ineligible_jd", "duplicate"]
+        stats = self._limit_cycle([dict(pre, path=p) for p in reasons] + [success] * 3, 2)
+        self.assertEqual(stats["skipped_by_reason"], dict.fromkeys(reasons, 1))
+        self.assertEqual((stats["inspected"], stats["attempted"], stats["applied"]), (6, 2, 2))
+        self.assertEqual(stats["stop_reason"], "attempt_limit")
+
+    def test_79_cron_all_external_is_bounded(self):
+        external = dict(status="skipped", path="external_ats_restricted",
+                        clicked_apply=False, attempt_state="pre_submission")
+        stats = self._limit_cycle([external] * 15, 2, "hourly_cron")
+        self.assertEqual((stats["inspected"], stats["attempted"]), (10, 0))
+        self.assertEqual(stats["stop_reason"], "inspection_limit")
+        self.assertEqual(get_queue_summary(self.uid)["queued_live"], 5)
+
+    def test_80_mixed_post_click_attempts(self):
+        stats = self._limit_cycle([
+            dict(status="failed", path="identity_mismatch", clicked_apply=False, attempt_state="pre_submission"),
+            dict(status="skipped", path="external_ats_restricted", clicked_apply=False,
+                 apply_click_started=True, attempt_state="pre_submission"),
+            dict(status="needs_user_answer", path="questionnaire", clicked_apply=False, attempt_state="pre_submission"),
+            dict(status="uncertain", uncertain=True, path="unknown", clicked_apply=True),
+            dict(status="applied", path="unverified", attempt_state="unknown"),
+            dict(status="applied", path="must_not_run", attempt_state="confirmed"),
+        ], 4, "hourly_cron")
+        self.assertEqual((stats["inspected"], stats["attempted"], stats["pending"]), (5, 4, 1))
+        self.assertEqual((stats["applied"], stats["uncertain"], stats["failed"]), (0, 2, 1))
+        self.assertEqual(get_queue_summary(self.uid)["queued_live"], 1)
+
+    def test_81_unhandled_interruption_preserves_uncertain(self):
+        stats = self._limit_cycle([RuntimeError("fixture interrupted"), {}], 2)
+        self.assertEqual((stats["attempted"], stats["uncertain"], stats["stop_reason"]), (1, 1, "interrupted"))
+        self.assertTrue(load_applications(self.uid)["limit_0"]["uncertain"])
+
+    def test_82_concurrent_and_stale_workflows(self):
+        from src.automation.apply_cycle_helper import LiveAttemptBudget
+        jobs = [{"job_id": f"shared_{i}", "title": "Fixture", "url": f"https://fixture.invalid/{i}"}
+                for i in range(3)]
+        enqueue_jobs_bulk(self.uid, jobs, portal="naukri", source_workflow="batch_apply", dry_run=False)
+        scraper = NaukriJobScraper(headless=True)
+        calls = []
+
+        async def run():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def apply(job):
+                calls.append(job["job_id"])
+                if job == jobs[0]:
+                    started.set()
+                    await release.wait()
+                    return dict(status="needs_user_answer", path="drawer", attempt_state="pre_submission")
+                return dict(status="applied", attempt_state="confirmed", path="path_1_easy_apply")
+
+            async def cycle(workflow):
+                budget = LiveAttemptBudget(1)
+                await execute_leased_apply_cycle(
+                    apply_queue=jobs, ledger={}, portal="naukri", source_workflow=workflow, dry_run=False,
+                    excluded_companies=[], apply_fn=apply, record_fn=scraper._mirror_recorded_entry,
+                    delay_seconds=0, budget=budget)
+                self.assertEqual(budget.attempted, 1)
+
+            first = asyncio.create_task(cycle("batch_apply"))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await cycle("hourly_cron")
+            release.set()
+            await first
+            await cycle("batch_apply")  # stale snapshot after lease release
+        asyncio.run(run())
+        self.assertEqual(calls, ["shared_0", "shared_1", "shared_2"])
+        self.assertEqual(load_applications(self.uid)["shared_0"]["status"], "needs_user_answer")
+        self.assertEqual(enqueue_jobs_bulk(self.uid, jobs, dry_run=False)["enqueued"], 0)
+
+    def test_83_missing_evidence_and_exhaustion(self):
+        stats = self._limit_cycle([dict(status="skipped", path="external_ats_restricted")], 2)
+        self.assertEqual((stats["attempted"], stats["stop_reason"]), (1, "exhausted"))
+
+    def test_84_time_and_zero_attempt_limits(self):
+        from src.automation.apply_cycle_helper import LiveAttemptBudget
+        self.assertTrue(LiveAttemptBudget(0).stopped())
+        budget = LiveAttemptBudget(5)
+        budget.deadline = 0
+        self.assertTrue(budget.stopped())
+        self.assertEqual(budget.report()["stop_reason"], "time_limit")
 
 
 if __name__ == "__main__":

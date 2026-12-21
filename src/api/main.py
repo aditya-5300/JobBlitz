@@ -908,6 +908,7 @@ async def _execute_scrape_and_apply(
         "already_applied_skipped": total_skipped,
         "excluded_companies_skipped": total_excluded,
         "jobs_targeted": total_applied,
+        "attempt_summary": all_results.get("naukri", {}).get("attempt_summary"),
         "applications_executed": all_executions,
         "portal_results": all_results,
         "dry_run": dry_run,

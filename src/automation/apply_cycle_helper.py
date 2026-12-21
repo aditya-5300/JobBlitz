@@ -1,5 +1,7 @@
 """Shared leased apply-cycle helpers for primary and secondary portal scrapers."""
 import asyncio
+import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -142,6 +144,67 @@ async def run_with_lease_heartbeat(
                 pass
 
 
+class LiveAttemptBudget:
+    """One sequential live workflow. Never cancel a submission to meet a deadline."""
+
+    def __init__(self, limit: int):
+        self.limit = max(0, limit)
+        self.inspection_limit = min(5 * self.limit, self.limit + 25)
+        self.deadline = time.monotonic() + 900
+        self.inspected = self.attempted = 0
+        self.skipped = Counter()
+        self.outcomes = Counter()
+        self.stop_reason = None
+
+    def stopped(self):
+        if not self.stop_reason:
+            if self.attempted >= self.limit:
+                self.stop_reason = "attempt_limit"
+            elif self.inspected >= self.inspection_limit:
+                self.stop_reason = "inspection_limit"
+            elif time.monotonic() >= self.deadline:
+                self.stop_reason = "time_limit"
+        return bool(self.stop_reason)
+
+    def reserve(self):
+        # Reserve before invoking browser work. Missing evidence cannot free a slot.
+        self.inspected += 1
+        self.attempted += 1
+
+    def finish(self, result, status):
+        reason = result.get("path") or result.get("error_type") or status
+        pre_click = (
+            result.get("clicked_apply") is False
+            and not result.get("apply_click_started")
+            and result.get("attempt_state") == "pre_submission"
+            and not result.get("uncertain")
+        )
+        if status in ("skipped", "expired") or result.get("status") == "already_applied":
+            self.skipped[reason] += 1
+            if pre_click:
+                self.attempted -= 1
+        else:
+            self.outcomes[status] += 1
+            if pre_click and status in ("failed", "quota_blocked", "shutdown"):
+                self.attempted -= 1
+        if reason == "auth_required":
+            self.stop_reason = reason
+
+    def report(self):
+        return {
+            "inspected": self.inspected,
+            "inspection_limit": self.inspection_limit,
+            "attempt_limit": self.limit,
+            "attempted": self.attempted,
+            "skipped_by_reason": dict(self.skipped),
+            "applied": self.outcomes["applied"],
+            "pending": self.outcomes["needs_user_answer"],
+            "uncertain": self.outcomes["uncertain"],
+            "failed": self.outcomes["failed"],
+            "stop_reason": self.stop_reason or "exhausted",
+        }
+
+
 async def execute_leased_apply_cycle(
     *,
     apply_queue: List[Dict[str, Any]],
@@ -155,6 +218,7 @@ async def execute_leased_apply_cycle(
     delay_seconds: float = 4.0,
     portal_label: Optional[str] = None,
     bypass_quota_guard: bool = False,
+    budget: Optional[LiveAttemptBudget] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """Enqueue, claim job-level leases, run apply_fn, and release leases safely."""
     uid = get_user_id()
@@ -166,30 +230,41 @@ async def execute_leased_apply_cycle(
     register_active_worker()
     try:
         for idx, job in enumerate(apply_queue):
+            if budget and budget.stopped():
+                break
             if is_shutting_down():
+                if budget:
+                    budget.stop_reason = "shutdown"
                 logger.info(f"[{label} SHUTDOWN] Server shutting down; stopping before claiming job {job.get('job_id')}.")
                 break
             if (not dry_run) and (not bypass_quota_guard) and load_portal_quota_state(uid, portal).get("blocked"):
+                if budget:
+                    budget.stop_reason = "quota_blocked"
                 logger.warning(f"[{label} QUOTA-STOP] Portal '{portal}' daily quota is blocked; stopping before claiming {job.get('job_id')}.")
                 break
 
             jid = job["job_id"]
             if excluded_companies and ProfileRepository.is_company_excluded(job.get("company", ""), excluded_companies):
+                if budget:
+                    budget.skipped["excluded_company"] += 1
                 continue
             if jid in seen_this_run:
+                if budget:
+                    budget.skipped["duplicate"] += 1
                 continue
             seen_this_run.add(jid)
 
-            enqueue_job(
-                uid,
-                jid,
-                portal=portal,
-                source_workflow=source_workflow,
-                payload=job,
-                priority=10 if source_workflow == "batch_apply" else 0,
-                dry_run=dry_run,
-                allow_live_promotion=not dry_run,
-            )
+            if not budget:
+                enqueue_job(
+                    uid,
+                    jid,
+                    portal=portal,
+                    source_workflow=source_workflow,
+                    payload=job,
+                    priority=10 if source_workflow == "batch_apply" else 0,
+                    dry_run=dry_run,
+                    allow_live_promotion=not dry_run,
+                )
             claim = claim_specific_job(
                 uid,
                 jid,
@@ -200,15 +275,27 @@ async def execute_leased_apply_cycle(
                 payload=job,
                 dry_run=dry_run,
                 allow_live_promotion=not dry_run,
+                require_queued=budget is not None,
             )
             if claim is None:
+                if budget:
+                    budget.skipped["leased_or_blocked"] += 1
                 logger.info(f"[{label} LEASE-SKIP] Job {jid} is currently leased or blocked.")
                 continue
+
+            # A contended SQLite claim can itself take us past the deadline.
+            if budget and (budget.stopped() or is_shutting_down()):
+                budget.stop_reason = budget.stop_reason or "shutdown"
+                complete_job_lease(uid, claim["queue_id"], worker_id, "queued",
+                                   requeue_on_shutdown=True)
+                break
 
             prev_retry = int(ledger.get(jid, {}).get("retry_count", job.get("retry_count", 0)) or 0)
             logger.info(f"[{label} {idx + 1}/{len(apply_queue)}] Applying: {job.get('title')} @ {job.get('company')}")
 
             lease_closed = False
+            if budget:
+                budget.reserve()
             try:
                 res = await run_with_lease_heartbeat(
                     uid=uid,
@@ -233,6 +320,9 @@ async def execute_leased_apply_cycle(
                 attempt_state = classify_attempt_state(res)
 
                 if res.get("quota_blocked") or res_status == "quota_blocked":
+                    if budget:
+                        budget.finish(res, "quota_blocked" if attempt_state == ATTEMPT_PRE_SUBMISSION else "uncertain")
+                        budget.stop_reason = "quota_blocked"
                     set_portal_quota_blocked(
                         uid,
                         portal,
@@ -285,6 +375,9 @@ async def execute_leased_apply_cycle(
                 # Preserve confirmed applied and uncertain outcomes even if shutdown started mid-flight;
                 # only requeue provably unsubmitted pre-submission failures during shutdown.
                 if should_requeue_on_shutdown(res, is_shutdown=is_shutting_down()):
+                    if budget:
+                        budget.finish(res, "shutdown")
+                        budget.stop_reason = "shutdown"
                     logger.warning(f"[{label} SHUTDOWN] Executor shut down before {jid} submitted (pre_submission); preserving queue & history.")
                     complete_job_lease(
                         uid,
@@ -320,7 +413,7 @@ async def execute_leased_apply_cycle(
                 if status == "uncertain":
                     entry["uncertain"] = True
 
-                complete_job_lease(
+                closed = complete_job_lease(
                     uid,
                     claim["queue_id"],
                     worker_id,
@@ -331,16 +424,30 @@ async def execute_leased_apply_cycle(
                     proof_screenshot=entry.get("proof_screenshot"),
                     path=entry.get("path"),
                     attempt_state=attempt_state,
+                    application_entry=entry if budget else None,
                 )
+                if budget and not closed:
+                    raise LeaseLostError("Job lease expired before outcome persistence")
                 lease_closed = True
                 ledger = record_fn(jid, entry)
+                if budget and status == "uncertain":
+                    res = {**res, "status": status, "uncertain": True}
                 applied_results.append({"job": job, "result": res})
 
+                if budget:
+                    budget.finish(res, status)
+                    if budget.stopped():
+                        break
                 if is_shutting_down():
+                    if budget:
+                        budget.stop_reason = "shutdown"
                     break
                 if idx < len(apply_queue) - 1 and delay_seconds > 0:
                     await asyncio.sleep(delay_seconds)
             except LeaseLostError as exc:
+                if budget:
+                    budget.outcomes["uncertain"] += 1
+                    budget.stop_reason = "lease_lost"
                 logger.warning(f"[{label}] {exc} (job={jid})")
                 lost_entry = {
                     **job,
@@ -353,7 +460,9 @@ async def execute_leased_apply_cycle(
                     "dry_run": dry_run,
                     "message": str(exc),
                 }
-                ledger = record_fn(jid, lost_entry)
+                # Never overwrite a new live lease owner's result.
+                if not budget:
+                    ledger = record_fn(jid, lost_entry)
                 applied_results.append({"job": job, "result": {"status": "uncertain", "uncertain": True, "message": str(exc)}})
             except asyncio.CancelledError:
                 # Never auto-retry an interrupted submission; mark uncertain until reconciled.
@@ -384,6 +493,24 @@ async def execute_leased_apply_cycle(
                 ledger = record_fn(jid, cancel_entry)
                 raise
             except Exception as exc:
+                if budget and lease_closed:
+                    raise  # Never overwrite an already committed outcome on mirror failure.
+                if budget:
+                    # A browser failure can occur after the click but before a result arrives.
+                    stamp = datetime.now().isoformat()
+                    message = "Interrupted live attempt; verify before retrying."
+                    if not complete_job_lease(uid, claim["queue_id"], worker_id, "uncertain",
+                                              error_message=message, applied_at=stamp,
+                                              dry_run=False, path="interrupted", attempt_state="unknown"):
+                        raise LeaseLostError("Interrupted job no longer owned by this worker") from exc
+                    outcome = {"status": "uncertain", "uncertain": True, "path": "interrupted",
+                               "attempt_state": "unknown", "message": message}
+                    ledger = record_fn(jid, {**job, **outcome, "applied_at": stamp, "dry_run": False,
+                                             "error_message": message, "retry_count": prev_retry})
+                    applied_results.append({"job": job, "result": outcome})
+                    budget.finish(outcome, "uncertain")
+                    budget.stop_reason = "interrupted"
+                    break
                 if (is_shutting_down() or "cannot schedule new futures after shutdown" in str(exc).lower()) and (not dry_run):
                     # If an unhandled exception happened during live shutdown, err on uncertain rather than requeuing blindly.
                     logger.warning(f"[{label} SHUTDOWN] Exception during live shutdown for {jid}: {exc}")
