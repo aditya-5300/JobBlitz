@@ -1,0 +1,29 @@
+name: Validate README Setup Path
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  validate-readme-path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate README.md does not reference outdated path
+        shell: python
+        run: |
+          from pathlib import Path
+          import sys
+
+          readme = Path("README.md").read_text(encoding="utf-8")
+          if "job-hunt-anya" in readme.lower():
+              print("ERROR: README.md still references outdated 'job-hunt-Anya' path.", file=sys.stderr)
+              sys.exit(1)
+          if r"cd D:\JobBlitz" not in readme:
+              print("ERROR: README.md must contain 'cd D:\\JobBlitz'.", file=sys.stderr)
+              sys.exit(1)
+          print("OK: README.md setup path is valid (cd D:\\JobBlitz).")
