@@ -5,7 +5,7 @@ A local web dashboard with authenticated, isolated user workspaces.
 ## Windows setup
 
 ```powershell
-cd D:\job-hunt-Anya
+cd D:\JobBlitz
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m playwright install chromium
