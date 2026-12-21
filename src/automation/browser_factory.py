@@ -178,6 +178,24 @@ class BrowserFactory:
     async def _launch_browser_context(
         self, timezone_id: Optional[str] = None
     ) -> Tuple[BrowserContext, Page]:
+        if self.platform_name == "naukri":
+            from src.automation.naukri_access import watch_account_responses
+            from src.automation.naukri_login import open_browser
+            from src.automation.naukri_session import NaukriSession
+            session = NaukriSession(self.state_file)
+            snapshot = session.snapshot()
+            status = session.status(snapshot)
+            if not status["authenticated"]:
+                raise RuntimeError(status["message"])
+            revision, active, _ = snapshot
+            self._playwright = await async_playwright().start()
+            self._browser = await open_browser(self._playwright, self.headless)
+            self._context = await self._browser.new_context(storage_state=session.storage(active))
+            page = await self._context.new_page()
+            page._naukri_expected = active["_verified"]["account"]
+            page._naukri_reject = lambda reason, code: session.record(revision, reason, http_status=code)
+            watch_account_responses(page)
+            return self._context, page
         self._playwright = await async_playwright().start()
 
         logger.debug(
@@ -280,6 +298,9 @@ class BrowserFactory:
 
     async def save_session_state(self) -> None:
         """Persist cookies and local storage state atomically under a per-file lock."""
+        if self.platform_name == "naukri":
+            # Background contexts are read-only, even after a successful operation.
+            return
         if self._context:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.state_file.with_name(f"{self.state_file.name}.{uuid.uuid4().hex}.tmp")

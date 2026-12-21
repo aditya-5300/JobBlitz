@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Page, BrowserContext
 
 from config.settings import settings
-from src.automation.naukri_access import page_health, response_problem, watch_account_responses
+from src.automation.naukri_access import require_account, page_health, response_problem, watch_account_responses
 from src.core.logger import logger
 from src.core.locks import is_shutting_down
 from src.core.profile_repository import ProfileRepository
@@ -137,11 +137,12 @@ class NaukriAutoApplyEngine:
         }
 
         try:
-            if self.supervised:
+            if self.supervised or vars(page).get("_naukri_expected"):
                 watch_account_responses(page)
             logger.info("Navigating to Naukri job listing...")
             navigation = await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
-            await asyncio.sleep(3)
+            if getattr(navigation, "status", None) != 403:
+                await asyncio.sleep(3)
 
             dom_health = await self.check_page_authenticated(page, navigation)
             if not dom_health.get("healthy"):
@@ -400,7 +401,7 @@ class NaukriAutoApplyEngine:
             # Snapshot pre-click state so pre-existing 'Applied' text can never be treated as a new submission.
             pre_click_applied = await self._check_easy_apply_success(page, allow_applied_button=True, job_info=job_info)
 
-            if self.supervised:
+            if self.supervised or vars(page).get("_naukri_expected"):
                 blocked = await self._supervised_guard(page, clicked=False)
                 if blocked:
                     return blocked
@@ -421,7 +422,7 @@ class NaukriAutoApplyEngine:
             # instead of sleeping blindly and missing transient confirmation toasts.
             poll_steps = 16  # 16 * 0.5s = 8.0s bounded wait
             for _ in range(poll_steps):
-                if self.supervised:
+                if self.supervised or vars(page).get("_naukri_expected"):
                     blocked = await self._supervised_guard(page, clicked=True)
                     if blocked:
                         if not popup_page_task.done():
@@ -634,7 +635,8 @@ class NaukriAutoApplyEngine:
             profile_url = service_url('https_www_naukri_com_mnjuser_profile')
             logger.info(f"Navigating to Naukri Profile: {profile_url}")
             navigation = await page.goto(profile_url, wait_until="domcontentloaded", timeout=45000)
-            await asyncio.sleep(4)
+            if getattr(navigation, "status", None) != 403:
+                await asyncio.sleep(4)
 
             # Check if session loaded
             health = await self.check_page_authenticated(page, navigation)
@@ -655,6 +657,7 @@ class NaukriAutoApplyEngine:
             if not file_input:
                 update_btn = await page.query_selector("a:has-text('Update resume'), span:has-text('Update resume'), .updateResume")
                 if update_btn:
+                    await require_account(page)
                     await update_btn.click()
                     await asyncio.sleep(1)
                 file_input = await page.wait_for_selector("input[type='file']", timeout=10000)
@@ -663,16 +666,18 @@ class NaukriAutoApplyEngine:
                 raise RuntimeError("Could not find file upload element on Naukri profile page.")
 
             logger.info(f"Setting input file to {pdf_path}...")
+            await require_account(page)
             await file_input.set_input_files(str(pdf_path))
             logger.info("Uploaded file. Waiting for Naukri to process and confirm...")
             await asyncio.sleep(5)
 
+            await require_account(page)
             # Proof screenshot
             proof = settings.LOGS_DIR / f"naukri_resume_sync_{timestamp}.png"
             await page.screenshot(path=str(proof))
             logger.info(f"Proof captured at: {proof}")
 
-            await factory.save_session_state()
+            # Only explicit Naukri verification can publish refreshed state.
 
             return {
                 "status": "success",
@@ -767,7 +772,7 @@ class NaukriAutoApplyEngine:
         target = probe_url or service_url("https_www_naukri_com_mnjuser_profile")
         parsed = urlparse(target)
         if (parsed.scheme != "https" or parsed.netloc.lower() not in ("www.naukri.com", "naukri.com")
-                or parsed.path.lower().startswith(("/apply", "/myapply/apply"))):
+                or not (parsed.path.rstrip("/") == "/mnjuser/profile" or re.fullmatch(r"/job-listings-[^/]+", parsed.path))):
             return {"available": False, "verified": False, "reason": "invalid_url",
                     "message": "Use a Naukri profile or job listing for the read-only check."}
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
@@ -775,11 +780,25 @@ class NaukriAutoApplyEngine:
         try:
             watch_account_responses(page)
             navigation = await page.goto(target, wait_until="domcontentloaded", timeout=30000)
-            await asyncio.sleep(2)
+            if getattr(navigation, "status", None) != 403:
+                await asyncio.sleep(2)
             dom_health = await self.check_page_authenticated(page, navigation)
             if not dom_health.get("healthy"):
                 return {"available": False, "verified": False, "reason": dom_health.get("reason", "session_expired"), "message": dom_health.get("message")}
             q_msg = await self._detect_daily_quota_limit(page)
+            if vars(page).get("_naukri_denied"):
+                return {"available": False, "verified": False, "reason": "access_denied",
+                        "message": "Naukri denied access. Quota unknown."}
+            if not q_msg and vars(page).get("_naukri_expected") and urlparse(page.url).path.rstrip("/") == "/mnjuser/profile":
+                from src.automation.naukri_session import remaining_today
+                count = await remaining_today(page)
+                final = await self.check_page_authenticated(page)
+                if not final["healthy"]:
+                    return {"available": False, "verified": False, "reason": final["reason"], "message": final["message"]}
+                if count is not None:
+                    return {"available": count > 0, "verified": True, "remaining": count,
+                            "reason": "remaining_today" if count else "daily_quota_expired",
+                            "message": f"Naukri reported {count} applications remaining today."}
             if q_msg:
                 return {"available": False, "verified": True, "reason": "daily_quota_expired", "message": f"Naukri quota restriction active: {q_msg}"}
         except Exception:
@@ -793,8 +812,7 @@ class NaukriAutoApplyEngine:
             "verified": False,
             "reason": "unverified_without_positive_evidence",
             "message": (
-                "Read-only check cannot prove Naukri quota availability from absence of a warning; "
-                "retaining quota-blocked status."
+                "No positive quota evidence. Remaining capacity is unknown."
             ),
         }
 
@@ -1217,8 +1235,14 @@ class NaukriAutoApplyEngine:
 
     async def _capture_authenticated_account_digest(self, page: Page, observed_digest: str = "") -> str:
         """Capture a hashed account-specific identifier from authenticated Naukri state/API (never generic DOM or cookies)."""
+        if vars(page).get("_naukri_denied"):
+            return ""
         if observed_digest:
             return observed_digest
+        if vars(page).get("_naukri_expected"):
+            # Reuse current account evidence. Never follow a denial with another request.
+            identity = vars(page).get("_naukri_identity")
+            return identity[1] if identity and identity[1] == page._naukri_expected else ""
         try:
             url_str = (page.url or "").lower()
             parsed = urlparse(url_str)
@@ -1358,7 +1382,11 @@ class NaukriAutoApplyEngine:
             return False, None, "missing_account_identity"
 
         try:
+            if vars(page).get("_naukri_denied"):
+                return False, None, "auth_lost"
             navigation = await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            if getattr(navigation, "status", None) == 403:
+                return False, None, "auth_lost"
             # Bounded wait for Naukri SPA apply-header hydration (#already-applied / #apply-button)
             for _ in range(7):
                 hydrated = False
@@ -1492,7 +1520,11 @@ class NaukriAutoApplyEngine:
         if callable(on_fn):
             on_fn("response", _on_response)
         try:
+            if vars(page).get("_naukri_denied"):
+                return False, None, "auth_lost"
             navigation = await page.goto("https://www.naukri.com/myapply/historypage", wait_until="domcontentloaded", timeout=25000)
+            if getattr(navigation, "status", None) == 403:
+                return False, None, "auth_lost"
             await asyncio.sleep(2.0)
             if pending_tasks:
                 try:
@@ -1622,7 +1654,7 @@ class NaukriAutoApplyEngine:
 
             await asyncio.sleep(0.25)
 
-            if self.supervised:
+            if self.supervised or vars(page).get("_naukri_expected"):
                 blocked = await self._supervised_guard(page, clicked=True)
                 if blocked:
                     return blocked
@@ -1952,7 +1984,7 @@ class NaukriAutoApplyEngine:
                         target_chip = chip
 
                 if target_chip:
-                    if self.supervised:
+                    if self.supervised or vars(page).get("_naukri_expected"):
                         blocked = await self._supervised_guard(page, clicked=True)
                         if blocked:
                             return blocked
@@ -2091,7 +2123,7 @@ class NaukriAutoApplyEngine:
                     job_info["submission_action_at"] = datetime.now(timezone.utc).isoformat()
                 if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
                     answered_questions.append(step_answered)
-                if self.supervised:
+                if self.supervised or vars(page).get("_naukri_expected"):
                     blocked = await self._supervised_guard(page, clicked=True)
                     if blocked:
                         return blocked
@@ -2103,7 +2135,7 @@ class NaukriAutoApplyEngine:
                     job_info["submission_action_at"] = datetime.now(timezone.utc).isoformat()
                 if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
                     answered_questions.append(step_answered)
-                if self.supervised:
+                if self.supervised or vars(page).get("_naukri_expected"):
                     blocked = await self._supervised_guard(page, clicked=True)
                     if blocked:
                         return blocked

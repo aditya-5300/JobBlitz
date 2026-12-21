@@ -68,55 +68,15 @@ class AlgorithmicFreshnessCron:
         try:
             profile_url = service_url('https_www_naukri_com_mnjuser_profile')
             logger.info(f"Navigating to Naukri Profile: {profile_url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=60000)
-            await asyncio.sleep(3)
-
-            page_title = await page.title()
-            page_content = await page.content()
-
-            # Detect Akamai or Cloudflare bot blocks
-            if "Access Denied" in page_title or "Access Denied" in page_content:
-                msg = "Naukri Akamai Access Denied: Session cookies missing or expired. Please run 'login_naukri_sso.bat' or Launch SSO."
-                logger.error(msg)
-                screenshot_path = settings.LOGS_DIR / "naukri_freshness_error.png"
-                await page.screenshot(path=str(screenshot_path))
-                await self._send_webhook_alert("Naukri Akamai Block", msg)
+            from src.automation.naukri_access import page_health, require_account
+            response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=60000)
+            if response is None or response.status != 200:
                 return False
-
-            # Check if login is required
-            if "login" in page.url.lower() or "nlogin" in page.url.lower() or await page.query_selector("input#usernameField"):
-                logger.warning("Naukri session is unauthenticated. Initiating login sequence...")
-                if not settings.NAUKRI_USERNAME or not settings.NAUKRI_PASSWORD:
-                    msg = "Naukri credentials missing and no active SSO session. Please run 'login_naukri_sso.bat'."
-                    logger.error(msg)
-                    await self._send_webhook_alert("Naukri Login Failed", msg)
-                    return False
-
-                # Perform login
-                await page.fill("input#usernameField", settings.NAUKRI_USERNAME)
-                await page.fill("input#passwordField", settings.NAUKRI_PASSWORD)
-                await page.click("button[type='submit']")
-                logger.info("Submitted login credentials. Waiting for authentication navigation...")
-
-                try:
-                    await page.wait_for_url(
-                        lambda url: "mnjuser" in url or "homepage" in url or "profile" in url,
-                        timeout=30000,
-                    )
-                except Exception:
-                    # Check if OTP / Captcha screen triggered
-                    if await page.query_selector("input[placeholder*='OTP'], .otp-container, iframe[src*='recaptcha']"):
-                        err_msg = "Naukri requires OTP or CAPTCHA resolution. Re-run with --interactive to authenticate."
-                        logger.error(err_msg)
-                        screenshot_path = settings.LOGS_DIR / "naukri_otp_blocked.png"
-                        await page.screenshot(path=str(screenshot_path))
-                        await self._send_webhook_alert("Naukri 2FA/CAPTCHA Block", err_msg)
-                        return False
-
-                await factory.save_session_state()
-                logger.info("Login successful. Navigating back to profile page...")
-                await page.goto(profile_url, wait_until="domcontentloaded")
-                await asyncio.sleep(3)
+            await asyncio.sleep(3)
+            health = await page_health(page, response)
+            if not health["healthy"]:
+                logger.warning(f"Naukri profile check stopped ({health['reason']})")
+                return False
 
             # Verify profile loaded
             await page.wait_for_selector(".profile-summary, .widgetHead, .resumeHeadline, .profileSummary", timeout=30000)
@@ -141,6 +101,7 @@ class AlgorithmicFreshnessCron:
                     break
 
             if edit_btn:
+                await require_account(page)
                 await edit_btn.click()
                 await asyncio.sleep(1.5)
 
@@ -149,7 +110,6 @@ class AlgorithmicFreshnessCron:
                     timeout=10000,
                 )
                 current_text = await textarea.input_value()
-                logger.info(f"Current Resume Headline length: {len(current_text)} characters. Value: '{current_text[:30]}...'")
 
                 # Micro-edit: Toggle trailing space
                 if current_text.endswith(" "):
@@ -157,6 +117,7 @@ class AlgorithmicFreshnessCron:
                 else:
                     new_text = current_text + " "
 
+                await require_account(page)
                 await textarea.fill(new_text)
                 await asyncio.sleep(1)
 
@@ -190,6 +151,7 @@ class AlgorithmicFreshnessCron:
                             break
 
                 if save_btn:
+                    await require_account(page)
                     await save_btn.click()
                     logger.info("Saved micro-edited Resume Headline to Naukri.")
                     await asyncio.sleep(2)
@@ -202,6 +164,7 @@ class AlgorithmicFreshnessCron:
                     "div[widget-id='profileSummary'] .edit, .profileSummary .edit",
                     timeout=15000,
                 )
+                await require_account(page)
                 await summary_edit.click()
                 await asyncio.sleep(1.5)
 
@@ -211,17 +174,17 @@ class AlgorithmicFreshnessCron:
                 )
                 current_text = await textarea.input_value()
                 new_text = current_text[:-1] if current_text.endswith(".") else current_text + "."
+                await require_account(page)
                 await textarea.fill(new_text)
                 await asyncio.sleep(1)
 
                 save_btn = await page.wait_for_selector("button:has-text('Save')", timeout=10000)
+                await require_account(page)
                 await save_btn.click()
                 logger.info("Saved micro-edited Profile Summary to Naukri.")
                 await asyncio.sleep(2)
 
-            # Persist fresh session state
-            await factory.save_session_state()
-
+            await require_account(page)
             # Screenshot confirmation
             screenshot_path = settings.LOGS_DIR / "naukri_freshness_success.png"
             await page.screenshot(path=str(screenshot_path))

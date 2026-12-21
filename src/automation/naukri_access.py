@@ -1,4 +1,5 @@
 """Evidence checks shared by Naukri navigation, SSO and application workflows."""
+import hashlib
 import re
 from urllib.parse import urlparse
 
@@ -13,6 +14,7 @@ def problem(reason):
         "rate_limited": "Naukri is rate limiting requests.",
         "network_error": "Naukri could not be reached.",
         "invalid_response": "Naukri returned an invalid or unexpected response.",
+        "account_mismatch": "Account identity changed. Reconnect manually.",
         "auth_unverified": "No positive evidence of an authenticated Naukri account.",
     }[reason]}
 
@@ -36,19 +38,49 @@ def watch_account_responses(page):
     if not isinstance(getattr(page, "_naukri_checks", None), list):
         page._naukri_checks = []
 
+        requests = set()
+
+        def started(request):
+            if request.resource_type in ("xhr", "fetch"):
+                requests.add(request)
+
+        def finished(request):
+            requests.discard(request)
+
         def observe(response):
             url = urlparse(response.url)
             if url.hostname not in ("naukri.com", "www.naukri.com") or url.scheme != "https":
                 return
+            if response.status == 403 and response.request.resource_type in ("document", "xhr", "fetch"):
+                page._naukri_denied = True
+                record = vars(page).get("_naukri_reject")
+                if record:
+                    record("access_denied", 403)
             if response.request.resource_type in ("xhr", "fetch") and any(
                 key in url.path for key in ("/users/self/dashboard", "/applyapi/v5/history")
             ):
-                page._naukri_checks.append(response)
+                if response.request in requests and response.frame == page.main_frame:
+                    page._naukri_checks.append(response)
             elif response.request.resource_type == "document" and response.frame == page.main_frame:
+                requests.clear()
+                page._naukri_checks = []
                 page._naukri_document = response
+                page._naukri_dashboard = None
+                page._naukri_identity = None
 
         if callable(getattr(page, "on", None)):
+            page.on("request", started)
             page.on("response", observe)
+            page.on("requestfinished", finished)
+            page.on("requestfailed", finished)
+
+
+def _identity(info):
+    key = next((info.get(k) for k in ("profileId", "resId", "userId", "encId") if info.get(k)), "")
+    email = info.get("email") or info.get("emailId") or ""
+    if type(key) not in (str, int) or not str(key).strip():
+        return "", ""
+    return (email if isinstance(email, str) else ""), hashlib.sha256(str(key).strip().encode()).hexdigest()
 
 
 async def _api_problem(page):
@@ -64,10 +96,13 @@ async def _api_problem(page):
             data = await response.json()
         except Exception:
             return "invalid_response"
+        if pending is not page._naukri_checks:
+            return "invalid_response"
         if "/users/self/dashboard" in response.url:
-            from src.automation.naukri_apply_engine import NaukriAutoApplyEngine
-            if not NaukriAutoApplyEngine._extract_account_id_from_payload(data):
+            info = data.get("dashBoard", data) if isinstance(data, dict) else None
+            if not isinstance(info, dict) or not _identity(info)[1]:
                 return "invalid_response"
+            page._naukri_dashboard = info
         elif not (isinstance(data, list) or (isinstance(data, dict) and any(
             isinstance(data.get(k), list) for k in ("applyDetails", "jobs", "data", "applies", "jobList", "history")
         ))):
@@ -77,8 +112,31 @@ async def _api_problem(page):
 
 
 async def page_health(page, response=NO_NAVIGATION, *, history_evidence=False):
+    if "_naukri_identity" in vars(page):
+        page._naukri_identity = None
+    document = vars(page).get("_naukri_document")
+    result = await _page_health(page, response, history_evidence=history_evidence)
+    if vars(page).get("_naukri_denied"):
+        result = problem("access_denied")
+    elif document is not vars(page).get("_naukri_document"):
+        result = problem("invalid_response")
+    reject = vars(page).get("_naukri_reject")
+    if reject and result["reason"] in ("session_expired", "account_mismatch", "access_denied", "challenge", "rate_limited"):
+        reject(result["reason"], getattr(document, "status", None))
+    return result
+
+
+async def require_account(page):
+    health = await page_health(page)
+    if not health["healthy"]:
+        raise RuntimeError(health["message"])
+
+
+async def _page_health(page, response, *, history_evidence):
     """Require affirmative account evidence. Never infer expiry from an edge denial."""
     try:
+        if vars(page).get("_naukri_denied") or getattr(response, "status", None) == 403:
+            return problem("access_denied")
         url = urlparse(page.url or "")
         if url.scheme in ("chrome-error", "about", ""):
             return problem("network_error")
@@ -116,14 +174,30 @@ async def page_health(page, response=NO_NAVIGATION, *, history_evidence=False):
             return problem("session_expired")
         if await page.query_selector("iframe[src*='captcha']:visible, input[autocomplete='one-time-code']:visible"):
             return problem("challenge")
-        nav = await page.query_selector(".nI-gNb-drawer:visible, a[href*='mnjuser/profile']:visible, img.user-img:visible")
-        # Current document state only. Local storage and saved cookies can outlive login.
-        if not nav and await page.evaluate("""() => {
+        # Only account-specific evidence from this document or its own dashboard.
+        info = await page.evaluate("""() => {
             const s = window.__INITIAL_STATE__ || window.__NUXT__ || {};
-            const u = s.user || s.userDetails || s.profile || {};
-            return !!(u.profileId || u.resId || u.userId || u.encId);
-        }""") is not True:
+            const u = s.user || s.userDetails || s.dashBoard || s.profile || {};
+            const field = document.querySelector('.user-email, [widget-id="header"] .email, .user-info .email, .email');
+            return {profileId:u.profileId, resId:u.resId, userId:u.userId, encId:u.encId,
+                    email:u.email || u.emailId, visibleEmail:field?.innerText?.trim()};
+        }""")
+        info = info if isinstance(info, dict) else {}
+        email, account = _identity(info)
+        api_email, api_account = _identity(vars(page).get("_naukri_dashboard") or {})
+        emails = {v.strip().casefold() for v in (email, api_email, info.get("visibleEmail"))
+                  if isinstance(v, str) and "@" in v and "*" not in v}
+        if len(emails) > 1 or (account and api_account and account != api_account):
+            return problem("account_mismatch")
+        account = account or api_account
+        if not account:
             return problem("auth_unverified")
+        expected = vars(page).get("_naukri_expected")
+        if expected and account != expected:
+            return problem("account_mismatch")
+        page._naukri_identity = (next(iter(emails), ""), account)
+        if vars(page).get("_naukri_denied"):
+            return problem("access_denied")
         return {"healthy": True, "reason": "ok", "message": "Authenticated."}
     except Exception:
         return problem("network_error")

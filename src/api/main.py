@@ -33,6 +33,7 @@ from src.core.locks import (
 from src.core.profile_repository import ProfileRepository
 from src.automation.browser_factory import safe_playwright_exec, BrowserFactory
 from src.automation.sso_manager import SSOManager
+from src.automation.naukri_session import quota_status
 from src.automation.freshness_cron import (
     AlgorithmicFreshnessCron,
     bootstrap_interactive_session,
@@ -329,21 +330,23 @@ async def get_system_status():
     elif settings.GEMINI_API_KEY and not settings.GEMINI_API_KEY.startswith("AIzaSy_your_"):
         active_tier = f"Tier 3: Google Gemini ({settings.GEMINI_MODEL})"
 
-    naukri_mgr = SSOManager("naukri")
+    naukri_info = SSOManager("naukri").get_sso_info()
     bayt_mgr = SSOManager("bayt")
     indeed_mgr = SSOManager("indeed")
     cutshort_mgr = SSOManager("cutshort")
     wellfound_mgr = SSOManager("wellfound")
     hirist_mgr = SSOManager("hirist")
-
+    from src.core.db.store import load_portal_quota_state
+    quota = load_portal_quota_state(user_id(), "naukri")
     return {
         "status": "operational",
         "llm_tier": active_tier,
         "gulf_time_gst": now_gst.strftime("%H:%M:%S GST"),
         "gulf_window_active": gulf_active,
         "playwright_headless": settings.HEADLESS,
-        "naukri_authenticated": bool(naukri_mgr.get_sso_info().get("authenticated")),
-        "naukri_sso": naukri_mgr.get_sso_info(),
+        "naukri_authenticated": naukri_info["authenticated"],
+        "naukri_sso": naukri_info,
+        "naukri_quota_status": quota_status(quota.get("blocked")),
         "bayt_authenticated": bayt_mgr.has_session(),
         "bayt_sso": bayt_mgr.get_sso_info(),
         "indeed_authenticated": indeed_mgr.has_session(),
@@ -904,9 +907,12 @@ async def _execute_scrape_and_apply(
             logger.error(f"[API] Hirist apply cycle error: {e}")
             all_results["hirist"] = {"status": "error", "message": str(e)}
 
+    nk = all_results.get("naukri", {})
+    from src.automation.naukri_session import MESSAGES
+    stopped = nk.get("stop_reason") in (*MESSAGES, "auth_required")
     return {
-        "status": all_results["naukri"]["status"] if supervised else "cycle_completed",
-        "stop_reason": all_results.get("naukri", {}).get("stop_reason") or (all_results.get("naukri", {}).get("status") if supervised else None),
+        "status": "stopped" if stopped else (nk["status"] if supervised else "cycle_completed"),
+        "stop_reason": nk.get("stop_reason") or (nk.get("status") if supervised else None),
         "portals_run": selected,
         "jobs_scraped": total_scraped,
         "already_applied_skipped": total_skipped,
@@ -1369,6 +1375,10 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
                 "status": final_status,
                 "path": res_path,
             })
+            if portal == "naukri" and (res_path == "auth_required" or res.get("error_type") == "access_denied"):
+                return {"status": "stopped", "stop_reason": "auth_required",
+                        "message": "Naukri access could not be verified. Retry stopped.",
+                        "retried_count": len(retried_results), "jobs_retried": retried_results}
             if is_shutting_down():
                 break
             await asyncio.sleep(2)
@@ -1686,15 +1696,22 @@ async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
                 body.probe_url,
                 operator_authorized=True,
             )
+            blocked = bool(load_portal_quota_state(uid, "naukri").get("blocked") or
+                           (probe.get("verified") and probe.get("reason") == "daily_quota_expired"))
+            if probe.get("verified") and probe.get("reason") == "daily_quota_expired":
+                from src.core.db.store import set_portal_quota_blocked
+                set_portal_quota_blocked(uid, workflow="read_only_verification")
+            status = quota_status(blocked, probe.get("remaining") if probe.get("verified") else None)
             return {
-                "status": "blocked" if probe.get("verified") or load_portal_quota_state(uid, "naukri").get("blocked") else "unverified",
-                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked") or probe.get("reason") == "daily_quota_expired"),
+                "status": "unverified" if status == "UNKNOWN" else status.lower(),
+                "quota_status": status,
+                "quota_blocked": status == "BLOCKED",
                 "reason": probe.get("reason"),
                 "verified": bool(probe.get("verified", False)),
                 "message": probe.get("message"),
             }
         except Exception:
-            return JSONResponse(status_code=503, content={"status": "unverified", "verified": False,
+            return JSONResponse(status_code=503, content={"status": "unverified", "quota_status": "UNKNOWN", "verified": False,
                                                            "message": "Unable to verify Naukri quota."})
 
     ok_url, norm_url, canonical_jid, url_err = _validate_naukri_probe_url(body.probe_url)
@@ -1798,10 +1815,12 @@ async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
             )
             if cleared:
                 return {
+                    # Legacy status indicates clearing the old block, not remaining capacity.
                     "status": "available",
                     "quota_blocked": False,
                     "job_id": canonical_jid,
-                    "message": "Naukri quota availability confirmed via supervised single-job submission.",
+                    "quota_status": "UNKNOWN",
+                    "message": "One application was confirmed. Remaining quota is unknown.",
                 }
             return {
                 "status": "blocked",
@@ -1831,7 +1850,8 @@ async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
 async def get_sso_status_api():
     """Retrieve active SSO authentication status, candidate names, and cookie counts for all platforms."""
     return {
-        "naukri": SSOManager("naukri").get_sso_info(),
+        "naukri": {**SSOManager("naukri").get_sso_info(),
+                   "connecting": (user_id(), "naukri") in _active_sso_tasks},
         "bayt": SSOManager("bayt").get_sso_info(),
         "indeed": SSOManager("indeed").get_sso_info(),
         "cutshort": SSOManager("cutshort").get_sso_info(),
@@ -1862,7 +1882,7 @@ async def _exec_sso_bootstrap(platform: str, timeout: int) -> Dict[str, Any]:
 
 @app.post("/api/sso/bootstrap")
 async def run_sso_bootstrap_api(req: SSOBootstrapRequest):
-    """Launch visible Edge/Chrome for SSO authentication (Google/LinkedIn) without bot blocks."""
+    """Start interactive portal sign-in for the current user."""
     logger.info(f"Triggering interactive SSO bootstrap for [{req.platform}] (timeout: {req.timeout_seconds}s)...")
 
     # If already running for this platform, notify client
@@ -1881,7 +1901,8 @@ async def run_sso_bootstrap_api(req: SSOBootstrapRequest):
     return {
         "status": "launched",
         "platform": req.platform,
-        "message": f"Interactive browser window launched on your desktop for {req.platform.upper()}! Please complete sign-in with Google/LinkedIn in the opened window. Cookies and profile will be saved automatically.",
+        "message": "Complete sign-in on Naukri in the browser window. Only a matching verified profile will be saved."
+        if req.platform == "naukri" else f"Interactive browser window launched on your desktop for {req.platform.upper()}! Please complete sign-in with Google/LinkedIn in the opened window. Cookies and profile will be saved automatically.",
     }
 
 

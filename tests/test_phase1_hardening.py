@@ -318,7 +318,7 @@ class Phase1HardeningTests(unittest.TestCase):
             self.assertIsNotNone(scraper.last_session_health)
             self.assertFalse(scraper.last_session_health["healthy"])
 
-            # 2. Valid non-expired cookie -> healthy at cookie pre-check
+            # 2. A current cookie alone does not prove account identity
             write_json_atomic(
                 state_file,
                 {
@@ -333,7 +333,8 @@ class Phase1HardeningTests(unittest.TestCase):
                 },
             )
             health_ok = scraper.check_session_health()
-            self.assertTrue(health_ok["healthy"])
+            self.assertFalse(health_ok["healthy"])
+            self.assertEqual(health_ok["reason"], "auth_unverified")
 
             # 3. DOM login wall vs network error in check_page_authenticated
             engine = NaukriAutoApplyEngine(headless=True, dry_run=True)

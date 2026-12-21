@@ -130,9 +130,13 @@ async def _execute_scraper_cycle(dry_run: bool, portals: list = None, source_wor
             all_results["hirist"] = {"status": "error", "message": str(e)}
 
     naukri_res = all_results.get("naukri") or {}
-    cycle_status = naukri_res.get("status") if naukri_res.get("status") in ("quota_blocked", "shutdown", "session_expired") else "cycle_completed"
+    from src.automation.naukri_session import MESSAGES
+    cycle_status = naukri_res.get("status", "cycle_completed")
+    if cycle_status not in ("quota_blocked", "shutdown", "stopped", *MESSAGES):
+        cycle_status = "cycle_completed"
     return {
         "status": cycle_status,
+        "stop_reason": naukri_res.get("stop_reason"),
         "quota_blocked": bool(naukri_res.get("quota_blocked", False)),
         "quota_reason": naukri_res.get("quota_reason"),
         "portals_run": portals,
@@ -449,7 +453,7 @@ class HourlyApplyCron:
             "lease_lost", "interrupted", "shutdown"
         ):
             outcome_label = "Interrupted"
-        elif raw_status in ("failed", "error", "session_expired") or (inspected > 0 and applied_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0):
+        elif raw_status in ("failed", "error", "stopped", "session_expired", "session_partial", "session_missing", "auth_unverified", "account_mismatch", "access_denied", "challenge", "invalid_response", "network_error", "rate_limited") or (inspected > 0 and applied_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0):
             outcome_label = "Failed"
         elif jobs_scraped == 0 and inspected == 0:
             outcome_label = "Empty"

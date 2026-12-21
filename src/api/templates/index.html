@@ -1314,31 +1314,18 @@
                             <span id="naukri-session-pill" class="text-[10px] px-2.5 py-1 rounded-full font-bold bg-slate-800 text-slate-400">Checking...</span>
                         </div>
 
-                        <!-- SSO Profile Details Extracted -->
-                        <div class="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-xs space-y-1.5">
-                            <div class="flex justify-between items-center">
-                                <span class="text-slate-400">SSO Candidate:</span>
-                                <span id="naukri-sso-name" class="font-bold text-white">Not logged in</span>
-                            </div>
-                            <div class="flex justify-between items-center">
-                                <span class="text-slate-400">Registered Email:</span>
-                                <span id="naukri-sso-email" class="font-mono text-cyan-400">N/A</span>
-                            </div>
-                            <div class="flex justify-between items-center">
-                                <span class="text-slate-400">Active Cookies:</span>
-                                <span id="naukri-sso-cookies" class="text-amber-400">0 cookies</span>
-                            </div>
-                            <div class="flex justify-between items-center">
-                                <span class="text-slate-400">Last Synced:</span>
-                                <span id="naukri-sso-time" class="text-slate-500">Never</span>
-                            </div>
+                        <div class="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-xs space-y-2" role="status">
+                            <p id="naukri-session-detail" class="text-slate-200">Checking account identity...</p>
+                            <p id="naukri-last-check" class="text-slate-400"></p>
+                            <button type="button" class="underline text-blue-300" onclick="checkNaukriQuota(this)">Check daily quota without applying</button>
+                            <p id="naukri-quota" class="text-amber-300">Daily quota unknown</p>
                         </div>
 
                         <!-- SSO Actions -->
                         <div class="space-y-2 pt-1">
                             <button id="btn-naukri-sso" onclick="launchSso('naukri')" class="w-full py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center justify-center space-x-2 transition shadow-md shadow-blue-600/20">
                                 <i class="fa-brands fa-google text-sm"></i>
-                                <span>Launch Naukri SSO Login (Google / LinkedIn)</span>
+                                <span>Reconnect manually on Naukri</span>
                             </button>
                             <div class="flex space-x-2">
                                 <button onclick="verifySso('naukri')" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-lg text-[11px] font-medium flex items-center justify-center space-x-1.5 transition">
@@ -1350,19 +1337,19 @@
                                     <span>Import JSON</span>
                                 </button>
                             </div>
-                            <span class="text-[10px] text-slate-500 block">Opens Edge browser. Click 'Sign in with Google' or your SSO provider; cookies and profile are captured automatically.</span>
+                            <span class="text-[10px] text-slate-500 block">Complete sign-in in Naukri’s browser window. Your profile email must match JobBlitz. Verification never submits an application.</span>
                         </div>
 
                         <!-- Collapsible Cookie Importer -->
                         <div id="naukri-import-panel" class="hidden p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2 text-xs">
                             <label class="block text-slate-400">Paste Cookies / StorageState JSON:</label>
                             <textarea id="naukri-import-json" rows="3" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 font-mono text-[10px] text-slate-300" placeholder='{"cookies": [...]} or [{"name": "...", "value": "..."}]'></textarea>
-                            <button onclick="importSso('naukri')" class="w-full py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold">Import & Save Naukri Session</button>
+                            <button onclick="importSso('naukri')" class="w-full py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold">Stage Naukri session for verification</button>
                         </div>
 
                         <!-- Collapsible Legacy Email/Password (Optional Fallback) -->
                         <details class="text-xs text-slate-400 pt-1 border-t border-slate-800/80">
-                            <summary class="cursor-pointer hover:text-slate-300 py-1 font-medium">Optional: Password Fallback (if not using SSO)</summary>
+                            <summary class="cursor-pointer hover:text-slate-300 py-1 font-medium">Legacy settings (Naukri sign-in is manual)</summary>
                             <div class="space-y-2 pt-2">
                                 <div>
                                     <label class="block text-slate-500 mb-0.5">Email / Username</label>
@@ -2041,6 +2028,15 @@
                 };
 
                 updateBadge('naukri', data.naukri_authenticated, data.naukri_sso);
+                const quota = data.naukri_quota_status || 'UNKNOWN';
+                document.getElementById('naukri-quota').textContent = {
+                    AVAILABLE: 'Daily quota available at last check',
+                    BLOCKED: 'Daily quota blocked. Live applications paused.',
+                    UNKNOWN: 'Daily quota unknown. Sign-in alone does not confirm capacity.'
+                }[quota];
+                document.getElementById('naukri-session-detail').textContent = data.naukri_sso.message;
+                const checked = data.naukri_sso.last_checked_at;
+                document.getElementById('naukri-last-check').textContent = checked ? 'Last check ' + new Date(checked).toLocaleString() : 'No verified check yet';
                 updateBadge('indeed', data.indeed_authenticated, data.indeed_sso);
                 updateBadge('cutshort', data.cutshort_authenticated, data.cutshort_sso);
                 updateBadge('wellfound', data.wellfound_authenticated, data.wellfound_sso);
@@ -2063,6 +2059,8 @@
                 };
 
                 updateDashCard('naukri', data.naukri_authenticated, data.naukri_sso, 'text-blue-400');
+                const nk = document.getElementById('dash-naukri-name');
+                if (nk) nk.textContent = data.naukri_sso.status.replaceAll('_', ' ') + ' · Quota ' + quota;
                 updateDashCard('indeed', data.indeed_authenticated, data.indeed_sso, 'text-sky-400');
                 updateDashCard('cutshort', data.cutshort_authenticated, data.cutshort_sso, 'text-indigo-400');
                 updateDashCard('wellfound', data.wellfound_authenticated, data.wellfound_sso, 'text-purple-400');
@@ -2173,7 +2171,9 @@
                     }
                 };
 
-                updatePortalCard('naukri', data.naukri_has_session, data.naukri_sso);
+                updatePortalCard('naukri', data.naukri_sso.authenticated, data.naukri_sso);
+                document.getElementById('naukri-session-pill').textContent = data.naukri_sso.status.replaceAll('_', ' ');
+                document.getElementById('naukri-session-detail').textContent = data.naukri_sso.message;
                 updatePortalCard('bayt', data.bayt_has_session, data.bayt_sso);
                 updatePortalCard('indeed', data.indeed_has_session, data.indeed_sso);
                 updatePortalCard('cutshort', data.cutshort_has_session, data.cutshort_sso);
@@ -2213,6 +2213,15 @@
                         const sRes = await fetch('/api/sso/status');
                         const sData = await sRes.json();
                         const pInfo = sData[platform];
+                        if (platform === 'naukri' && pInfo && !pInfo.connecting) {
+                            clearInterval(pollInterval);
+                            btn.innerHTML = origHtml;
+                            btn.disabled = false;
+                            loadPortalSettings();
+                            fetchStatus();
+                            alert(pInfo.message);
+                            return;
+                        }
                         if (pInfo && pInfo.authenticated && pInfo.candidate_name && pInfo.candidate_name !== 'Unknown') {
                             clearInterval(pollInterval);
                             alert(`🎉 Success! Authenticated to ${platform.toUpperCase()} as ${pInfo.candidate_name}! Session cookies and profile saved.`);
@@ -2223,7 +2232,7 @@
                         }
                     } catch (e) {}
 
-                    if (attempts > 60) {
+                    if (attempts > (platform === "naukri" ? 130 : 60)) {
                         clearInterval(pollInterval);
                         btn.innerHTML = origHtml;
                         btn.disabled = false;
@@ -2234,6 +2243,24 @@
                 alert(`SSO Login Error: ${err}`);
                 btn.innerHTML = origHtml;
                 btn.disabled = false;
+            }
+        }
+
+        async function checkNaukriQuota(button) {
+            button.disabled = true;
+            try {
+                const res = await fetch('/api/naukri/quota/verify', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({operator_authorized: true, allow_single_live_probe: false})
+                });
+                const result = await res.json();
+                const label = result.quota_status || 'UNKNOWN';
+                alert('Daily quota ' + label + '\n' + (label === 'BLOCKED' ? 'Live applications remain blocked.' : result.message || 'No verified count.'));
+            } catch {
+                alert('Daily quota unknown. Verification failed.');
+            } finally {
+                button.disabled = false;
+                fetchStatus();
             }
         }
 
@@ -2266,6 +2293,7 @@
                     body: JSON.stringify({ platform: platform, raw_data: raw })
                 });
                 const data = await res.json();
+                if (platform === 'naukri') document.getElementById('naukri-import-json').value = '';
                 alert(data.message || "Import completed!");
                 document.getElementById(`${platform}-import-panel`).classList.add('hidden');
                 loadPortalSettings();

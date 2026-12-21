@@ -32,7 +32,11 @@ class SupervisedNaukriTests(unittest.TestCase):
     def page(self, body="My account", url="https://www.naukri.com/mnjuser/profile", nav=True):
         async def query(selector):
             return nav and "drawer" in selector
-        return SimpleNamespace(url=url, evaluate=AsyncMock(return_value=body),
+        async def evaluate(script):
+            if "document.body" in script:
+                return body
+            return {"profileId": "fixture"} if nav else {}
+        return SimpleNamespace(url=url, evaluate=evaluate,
                                query_selector=query, inner_text=AsyncMock(return_value=body))
 
     def test_denial_beats_profile_markers(self):

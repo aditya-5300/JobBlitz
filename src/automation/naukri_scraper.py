@@ -118,41 +118,9 @@ class NaukriJobScraper:
 
     @staticmethod
     def check_session_health(state_file: Optional[Path] = None) -> Dict[str, Any]:
-        """Inspect saved Naukri storageState cookies to detect missing or expired sessions."""
-        import time
-        from src.core.json_store import read_json
-        target = state_file or (settings.SESSIONS_DIR / "naukri_state.json")
-        if not target.exists():
-            return {
-                "healthy": False,
-                "reason": "session_missing",
-                "message": "Naukri session not found. Please reconnect via SSO Hub or run login_naukri_sso.bat.",
-            }
-        data = read_json(target, default={})
-        cookies = data.get("cookies") if isinstance(data, dict) else None
-        if not cookies:
-            return {
-                "healthy": False,
-                "reason": "session_missing",
-                "message": "Naukri session cookies are empty. Please reconnect via SSO Hub or run login_naukri_sso.bat.",
-            }
-        now = time.time()
-        naukri_auth_names = {"nauk_at", "mynaukri", "nkwit", "nauk_sid"}
-        expiring_auth = [
-            c for c in cookies
-            if isinstance(c, dict)
-            and "naukri" in str(c.get("domain", "")).lower()
-            and str(c.get("name", "")).lower() in naukri_auth_names
-            and isinstance(c.get("expires"), (int, float))
-            and c["expires"] > 0
-        ]
-        if expiring_auth and all(c["expires"] < now for c in expiring_auth):
-            return {
-                "healthy": False,
-                "reason": "session_expired",
-                "message": "Naukri authentication cookies have expired. Reconnect via SSO Hub or run login_naukri_sso.bat.",
-            }
-        return {"healthy": True, "reason": "ok", "message": "Naukri session cookies valid."}
+        from src.automation.naukri_session import NaukriSession
+        info = NaukriSession(state_file or settings.SESSIONS_DIR / "naukri_state.json").status()
+        return {"healthy": info["authenticated"], "reason": info["status"], "message": info["message"]}
 
     @staticmethod
     def parse_job_age_days_with_meta(date_str: str) -> Tuple[int, bool]:
@@ -438,15 +406,25 @@ class NaukriJobScraper:
                     page_failed = False
                     for attempt in range(3):
                         try:
+                            if vars(page).get("_naukri_denied"):
+                                from src.automation.naukri_access import problem
+                                self.last_session_health = problem("access_denied")
+                                blocked_reason = "access_denied"
+                                break
                             navigation = await page.goto(paged_url, wait_until="domcontentloaded", timeout=25000)
+                            if getattr(navigation, "status", None) == 403 or vars(page).get("_naukri_denied"):
+                                from src.automation.naukri_access import problem
+                                self.last_session_health = problem("access_denied")
+                                blocked_reason = "access_denied"
+                                break
                             await asyncio.sleep(2.5)
-                            if supervised:
+                            if supervised or vars(page).get("_naukri_expected"):
                                 health = await NaukriAutoApplyEngine.check_page_authenticated(page, navigation)
                                 if not health["healthy"]:
                                     self.last_session_health = health
                                     blocked_reason = health["reason"]
                                     break
-                                if await NaukriAutoApplyEngine._detect_daily_quota_limit(page):
+                                if supervised and await NaukriAutoApplyEngine._detect_daily_quota_limit(page):
                                     from src.core.db.store import set_portal_quota_blocked
                                     set_portal_quota_blocked(get_user_id(), "naukri", reason="daily_quota_expired",
                                                              workflow="batch_apply", message="Quota warning during discovery.")
@@ -468,6 +446,11 @@ class NaukriJobScraper:
                             )
                             break
                         except Exception as e:
+                            if vars(page).get("_naukri_denied"):
+                                from src.automation.naukri_access import problem
+                                self.last_session_health = problem("access_denied")
+                                blocked_reason = "access_denied"
+                                break
                             if supervised:
                                 blocked_reason = "network_error"
                                 break
@@ -750,6 +733,7 @@ class NaukriJobScraper:
         if not self.last_session_health.get("healthy"):
             return {
                 "status": self.last_session_health.get("reason", "session_expired"),
+                "stop_reason": self.last_session_health.get("reason", "auth_unverified"),
                 "message": self.last_session_health.get("message"),
                 "jobs_scraped": 0,
                 "already_applied_skipped": 0,
@@ -972,6 +956,8 @@ class NaukriJobScraper:
 
         quota_after = load_portal_quota_state(uid, "naukri") if not dry_run else {"blocked": False}
         final_status = "quota_blocked" if quota_after.get("blocked") else "cycle_completed"
+        if budget and budget.stop_reason == "auth_required":
+            final_status = "stopped"
         if supervised and budget.stop_reason not in (None, "attempt_limit", "inspection_limit", "time_limit", "quota_blocked"):
             final_status = "stopped"
         return {
