@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Page, BrowserContext
 
 from config.settings import settings
+from src.automation.naukri_access import page_health, response_problem, watch_account_responses
 from src.core.logger import logger
 from src.core.locks import is_shutting_down
 from src.core.profile_repository import ProfileRepository
@@ -33,58 +34,12 @@ class NaukriAutoApplyEngine:
         self.headless = settings.HEADLESS if headless is None else headless
         self.dry_run = dry_run
         self.allow_external_ats = allow_external_ats
+        self.supervised = False
         self.profile_repo = ProfileRepository()
         self.profile = self.profile_repo.load()
         self.pending_mgr = PendingQuestionsManager()
 
-    @staticmethod
-    async def check_page_authenticated(page: Page) -> Dict[str, Any]:
-        """Distinguish an expired/logged-out Naukri DOM from an authenticated session or browser/network error."""
-        url_lower = (page.url or "").lower()
-        if url_lower.startswith("chrome-error://") or url_lower in ("about:blank", ""):
-            return {
-                "healthy": False,
-                "reason": "network_error",
-                "message": f"Naukri page failed to load (browser error URL: {page.url or 'blank'}).",
-            }
-        if "/nlogin" in url_lower or "naukri.com/login" in url_lower:
-            return {
-                "healthy": False,
-                "reason": "session_expired",
-                "message": "Naukri redirected to login page (session expired). Reconnect via SSO Hub or login_naukri_sso.bat.",
-            }
-        try:
-            has_login_form = bool(await page.query_selector("#usernameField:visible, input[placeholder*='Email ID / Username']:visible"))
-            has_profile_nav = bool(await page.query_selector(".nI-gNb-drawer, a[href*='mnjuser/profile'], img.user-img"))
-            body_snippet = ((await page.evaluate("() => (document.body && document.body.innerText) || ''")) or "").lower()[:600]
-        except Exception as exc:
-            return {
-                "healthy": False,
-                "reason": "network_error",
-                "message": f"Naukri session check failed due to network/browser error: {exc}",
-            }
-        network_error_markers = (
-            "err_name_not_resolved",
-            "err_timed_out",
-            "err_connection_",
-            "this site can’t be reached",
-            "this site can't be reached",
-            "502 bad gateway",
-            "503 service unavailable",
-        )
-        if any(m in body_snippet for m in network_error_markers):
-            return {
-                "healthy": False,
-                "reason": "network_error",
-                "message": "Naukri page returned a browser/network error (not an authentication expiry).",
-            }
-        if has_login_form and not has_profile_nav:
-            return {
-                "healthy": False,
-                "reason": "session_expired",
-                "message": "Naukri session is logged out. Reconnect via SSO Hub or login_naukri_sso.bat.",
-            }
-        return {"healthy": True, "reason": "ok", "message": "Authenticated."}
+    check_page_authenticated = staticmethod(page_health)
 
     async def apply_to_job(
         self,
@@ -182,11 +137,13 @@ class NaukriAutoApplyEngine:
         }
 
         try:
+            if self.supervised:
+                watch_account_responses(page)
             logger.info("Navigating to Naukri job listing...")
-            await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
+            navigation = await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
             await asyncio.sleep(3)
 
-            dom_health = await self.check_page_authenticated(page)
+            dom_health = await self.check_page_authenticated(page, navigation)
             if not dom_health.get("healthy"):
                 logger.warning(f"[NAUKRI-AUTH] {dom_health.get('message')}")
                 result["path"] = "auth_required"
@@ -443,6 +400,10 @@ class NaukriAutoApplyEngine:
             # Snapshot pre-click state so pre-existing 'Applied' text can never be treated as a new submission.
             pre_click_applied = await self._check_easy_apply_success(page, allow_applied_button=True, job_info=job_info)
 
+            if self.supervised:
+                blocked = await self._supervised_guard(page, clicked=False)
+                if blocked:
+                    return blocked
             # Register popup observer BEFORE clicking Apply so fast ATS redirects are never missed.
             popup_page_task = asyncio.create_task(self._wait_for_popup(context, timeout=8))
 
@@ -460,6 +421,12 @@ class NaukriAutoApplyEngine:
             # instead of sleeping blindly and missing transient confirmation toasts.
             poll_steps = 16  # 16 * 0.5s = 8.0s bounded wait
             for _ in range(poll_steps):
+                if self.supervised:
+                    blocked = await self._supervised_guard(page, clicked=True)
+                    if blocked:
+                        if not popup_page_task.done():
+                            popup_page_task.cancel()
+                        return blocked
                 if popup_page_task.done():
                     try:
                         popup_page = popup_page_task.result()
@@ -666,12 +633,13 @@ class NaukriAutoApplyEngine:
         try:
             profile_url = service_url('https_www_naukri_com_mnjuser_profile')
             logger.info(f"Navigating to Naukri Profile: {profile_url}")
-            await page.goto(profile_url, wait_until="domcontentloaded", timeout=45000)
+            navigation = await page.goto(profile_url, wait_until="domcontentloaded", timeout=45000)
             await asyncio.sleep(4)
 
             # Check if session loaded
-            if "login" in page.url.lower():
-                raise RuntimeError("Naukri session expired. Please re-authenticate via SSO.")
+            health = await self.check_page_authenticated(page, navigation)
+            if not health["healthy"]:
+                raise RuntimeError(health["message"])
 
             # Locate file input element on profile
             file_input = None
@@ -731,7 +699,22 @@ class NaukriAutoApplyEngine:
     # =========================================================================
     # PATH 1 HELPERS
     # =========================================================================
-    async def _detect_daily_quota_limit(self, page: Page) -> Optional[str]:
+    async def _supervised_guard(self, page, *, clicked):
+        health = await self.check_page_authenticated(page)
+        quota = await self._detect_daily_quota_limit(page) if health["healthy"] else None
+        if health["healthy"] and not quota:
+            return None
+        return {
+            "status": "quota_blocked" if quota else ("uncertain" if clicked else "failed"),
+            "path": "quota_blocked" if quota else "auth_required",
+            "error_type": "daily_quota_expired" if quota else health["reason"],
+            "quota_blocked": bool(quota), "uncertain": clicked, "clicked_apply": clicked,
+            "attempt_state": "submission_attempted" if clicked else "pre_submission",
+            "message": "Portal quota warning." if quota else health["message"],
+        }
+
+    @staticmethod
+    async def _detect_daily_quota_limit(page: Page) -> Optional[str]:
         """Detect explicit Naukri daily application quota banners or messages."""
         quota_phrases = (
             "your daily quota has been expired",
@@ -782,17 +765,26 @@ class NaukriAutoApplyEngine:
             }
 
         target = probe_url or service_url("https_www_naukri_com_mnjuser_profile")
+        parsed = urlparse(target)
+        if (parsed.scheme != "https" or parsed.netloc.lower() not in ("www.naukri.com", "naukri.com")
+                or parsed.path.lower().startswith(("/apply", "/myapply/apply"))):
+            return {"available": False, "verified": False, "reason": "invalid_url",
+                    "message": "Use a Naukri profile or job listing for the read-only check."}
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
         _, page = await factory.init_session()
         try:
-            await page.goto(target, wait_until="domcontentloaded", timeout=30000)
+            watch_account_responses(page)
+            navigation = await page.goto(target, wait_until="domcontentloaded", timeout=30000)
             await asyncio.sleep(2)
-            dom_health = await self.check_page_authenticated(page)
+            dom_health = await self.check_page_authenticated(page, navigation)
             if not dom_health.get("healthy"):
                 return {"available": False, "verified": False, "reason": dom_health.get("reason", "session_expired"), "message": dom_health.get("message")}
             q_msg = await self._detect_daily_quota_limit(page)
             if q_msg:
                 return {"available": False, "verified": True, "reason": "daily_quota_expired", "message": f"Naukri quota restriction active: {q_msg}"}
+        except Exception:
+            return {"available": False, "verified": False, "reason": "network_error",
+                    "message": "Quota verification could not be completed."}
         finally:
             await factory.close()
 
@@ -1245,13 +1237,6 @@ class NaukriAutoApplyEngine:
                             const cid = u.profileId || u.resId || u.userId || u.encId || u.username || '';
                             if (cid) return String(cid);
                         }
-                        for (const store of [window.localStorage, window.sessionStorage]) {
-                            if (!store) continue;
-                            for (const k of ['profileId', 'resId', 'userId', 'naukri_profile_id']) {
-                                const v = store.getItem(k);
-                                if (v && v.trim()) return v.trim();
-                            }
-                        }
                         const ctrl = new AbortController();
                         const tid = setTimeout(() => ctrl.abort(), 2000);
                         const resp = await fetch('/cloudgateway-mynaukri/resman-aggregator-services/v1/users/self/dashboard?properties=userDetails', {
@@ -1260,7 +1245,8 @@ class NaukriAutoApplyEngine:
                             signal: ctrl.signal
                         });
                         clearTimeout(tid);
-                        if (resp && resp.ok) {
+                        if (resp && resp.status === 200 && !resp.redirected &&
+                            resp.headers.get('content-type')?.split(';')[0] === 'application/json') {
                             const j = await resp.json();
                             const d = (j && j.dashBoard) || j || {};
                             const cid = d.profileId || d.userId || d.resId || d.username || '';
@@ -1372,7 +1358,7 @@ class NaukriAutoApplyEngine:
             return False, None, "missing_account_identity"
 
         try:
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            navigation = await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
             # Bounded wait for Naukri SPA apply-header hydration (#already-applied / #apply-button)
             for _ in range(7):
                 hydrated = False
@@ -1387,8 +1373,12 @@ class NaukriAutoApplyEngine:
                 if hydrated:
                     break
                 await asyncio.sleep(0.5)
-            auth = await self.check_page_authenticated(page)
-            if not auth.get("healthy"):
+            auth = await self.check_page_authenticated(page, navigation)
+            if auth.get("reason") == "auth_unverified" and await self._detect_daily_quota_limit(page):
+                return False, None, "quota_blocked"
+            # A script-only portal can still prove the exact account via its dashboard.
+            # Only missing DOM evidence may defer to the mandatory digest comparison below.
+            if not auth.get("healthy") and auth.get("reason") != "auth_unverified":
                 logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=auth_lost step=jd jid={target_jid}")
                 return False, None, "auth_lost"
             if await self._detect_daily_quota_limit(page):
@@ -1438,9 +1428,11 @@ class NaukriAutoApplyEngine:
 
         def _on_response(resp):
             try:
-                if resp.status == 200 and _is_valid_naukri_api(resp.url or ""):
-                    ct = (resp.headers or {}).get("content-type", "").lower()
-                    if "json" in ct:
+                nonlocal schema_errors
+                if _is_valid_naukri_api(resp.url or "") and resp.request.resource_type in ("fetch", "xhr"):
+                    if response_problem(resp, api=True):
+                        schema_errors += 1
+                    else:
                         pending_tasks.append(asyncio.create_task(_read_json(resp)))
             except Exception:
                 pass
@@ -1500,15 +1492,17 @@ class NaukriAutoApplyEngine:
         if callable(on_fn):
             on_fn("response", _on_response)
         try:
-            await page.goto("https://www.naukri.com/myapply/historypage", wait_until="domcontentloaded", timeout=25000)
+            navigation = await page.goto("https://www.naukri.com/myapply/historypage", wait_until="domcontentloaded", timeout=25000)
             await asyncio.sleep(2.0)
             if pending_tasks:
                 try:
                     await asyncio.wait_for(asyncio.gather(*list(pending_tasks), return_exceptions=True), timeout=5.0)
                 except asyncio.TimeoutError:
                     pass
-            auth = await self.check_page_authenticated(page)
-            if not auth.get("healthy"):
+            if schema_errors:
+                return False, None, "malformed_history_schema"
+            auth = await page_health(page, navigation, history_evidence=bool(captured_records))
+            if not auth.get("healthy") and auth.get("reason") != "auth_unverified":
                 logger.info(f"[NAUKRI-CONFIRM] fallback_rejected reason=auth_lost step=history jid={target_jid}")
                 return False, None, "auth_lost"
             if await self._detect_daily_quota_limit(page):
@@ -1627,6 +1621,11 @@ class NaukriAutoApplyEngine:
                 }
 
             await asyncio.sleep(0.25)
+
+            if self.supervised:
+                blocked = await self._supervised_guard(page, clicked=True)
+                if blocked:
+                    return blocked
 
             # Check if finished (once per step)
             if await self._check_easy_apply_success(page, job_info=job_info):
@@ -1953,6 +1952,10 @@ class NaukriAutoApplyEngine:
                         target_chip = chip
 
                 if target_chip:
+                    if self.supervised:
+                        blocked = await self._supervised_guard(page, clicked=True)
+                        if blocked:
+                            return blocked
                     await target_chip.click()
                     # Verify underlying radio input became checked when present in real DOM
                     radio_ok = True
@@ -2088,6 +2091,10 @@ class NaukriAutoApplyEngine:
                     job_info["submission_action_at"] = datetime.now(timezone.utc).isoformat()
                 if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
                     answered_questions.append(step_answered)
+                if self.supervised:
+                    blocked = await self._supervised_guard(page, clicked=True)
+                    if blocked:
+                        return blocked
                 await next_btn.click()
                 await asyncio.sleep(1.5)
             elif text_input and not visible_chips:
@@ -2096,6 +2103,10 @@ class NaukriAutoApplyEngine:
                     job_info["submission_action_at"] = datetime.now(timezone.utc).isoformat()
                 if step_answered and (not answered_questions or answered_questions[-1]["question"] != step_answered["question"]):
                     answered_questions.append(step_answered)
+                if self.supervised:
+                    blocked = await self._supervised_guard(page, clicked=True)
+                    if blocked:
+                        return blocked
                 await page.keyboard.press("Enter")
                 await asyncio.sleep(1)
             else:

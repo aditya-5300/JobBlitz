@@ -92,6 +92,30 @@ class NaukriJobScraper:
         mirror_ledger_entry_best_effort(self.APPLIED_LEDGER_PATH, job_id, ledger.get(job_id, entry))
         return ledger
 
+    def _supervised_integrity(self) -> bool:
+        """Fail closed if the account mirror is unreadable or differs from SQLite."""
+        from src.core.db.engine import get_session
+        from src.core.json_store import get_path_lock
+        from sqlalchemy import text
+        import json
+
+        try:
+            with get_session() as session:
+                if session.get_bind().dialect.name == "sqlite":
+                    if session.scalar(text("PRAGMA quick_check")) != "ok" or session.execute(text("PRAGMA foreign_key_check")).first():
+                        return False
+            with get_path_lock(self.APPLIED_LEDGER_PATH):
+                mirror = json.loads(self.APPLIED_LEDGER_PATH.read_text(encoding="utf-8-sig"))
+            records = self.load_applied_ledger()
+            return records.keys() == mirror.keys() and all(
+                row.get("status") == mirror[jid].get("status")
+                and bool(row.get("uncertain")) == bool(mirror[jid].get("uncertain"))
+                and bool(row.get("dry_run", True)) == bool(mirror[jid].get("dry_run", True))
+                for jid, row in records.items()
+            )
+        except Exception:
+            return False
+
     @staticmethod
     def check_session_health(state_file: Optional[Path] = None) -> Dict[str, Any]:
         """Inspect saved Naukri storageState cookies to detect missing or expired sessions."""
@@ -279,6 +303,7 @@ class NaukriJobScraper:
         start_feed_index: int = 0,
         sort_by_date: bool = True,
         saved_feed_pages: Optional[Dict[str, int]] = None,
+        supervised: bool = False,
         target_location: str = "",
     ) -> List[Dict[str, Any]]:
         """Discover Naukri job cards across feeds using fair round-robin and adaptive pagination."""
@@ -356,6 +381,9 @@ class NaukriJobScraper:
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
         context, page = await factory.init_session()
 
+        if supervised:
+            from src.automation.naukri_access import watch_account_responses
+            watch_account_responses(page)
         scraped_jobs: List[Dict[str, Any]] = []
         seen_job_ids = set()
         n_feeds = len(urls_to_scrape)
@@ -410,10 +438,22 @@ class NaukriJobScraper:
                     page_failed = False
                     for attempt in range(3):
                         try:
-                            await page.goto(paged_url, wait_until="domcontentloaded", timeout=25000)
+                            navigation = await page.goto(paged_url, wait_until="domcontentloaded", timeout=25000)
                             await asyncio.sleep(2.5)
+                            if supervised:
+                                health = await NaukriAutoApplyEngine.check_page_authenticated(page, navigation)
+                                if not health["healthy"]:
+                                    self.last_session_health = health
+                                    blocked_reason = health["reason"]
+                                    break
+                                if await NaukriAutoApplyEngine._detect_daily_quota_limit(page):
+                                    from src.core.db.store import set_portal_quota_blocked
+                                    set_portal_quota_blocked(get_user_id(), "naukri", reason="daily_quota_expired",
+                                                             workflow="batch_apply", message="Quota warning during discovery.")
+                                    blocked_reason = "quota_blocked"
+                                    break
                             block = await self._detect_page_block(page)
-                            if block == "rate_limited" and attempt < 2:
+                            if not supervised and block == "rate_limited" and attempt < 2:
                                 backoff = 2.0 * (2 ** attempt)
                                 logger.warning(f"[RATE-LIMIT] Feed#{feed_idx} p{page_num} rate-limited; backing off {backoff}s")
                                 await asyncio.sleep(backoff)
@@ -428,6 +468,9 @@ class NaukriJobScraper:
                             )
                             break
                         except Exception as e:
+                            if supervised:
+                                blocked_reason = "network_error"
+                                break
                             if attempt < 2:
                                 await asyncio.sleep(1.5 * (attempt + 1))
                                 continue
@@ -625,9 +668,21 @@ class NaukriJobScraper:
         except Exception:
             user_cfg = settings
 
+        supervised = bool(kwargs.pop("supervised", False))
+        if supervised and (dry_run or source_workflow != "batch_apply"):
+            raise ValueError("Supervision requires live Naukri Batch Apply")
         repo = ProfileRepository()
         if excluded_companies is None:
             excluded_companies = repo.get_excluded_companies()
+        elif supervised:
+            excluded_companies = list(dict.fromkeys([*repo.get_excluded_companies(), *excluded_companies]))
+
+        def stopped(reason):
+            return {"status": "stopped", "stop_reason": reason, "jobs_scraped": 0,
+                    "jobs_targeted": 0, "applications_executed": [], "dry_run": False}
+
+        if supervised and not self._supervised_integrity():
+            return stopped("integrity_error")
 
         max_pages_per_feed = max(1, min(int(getattr(user_cfg, "MAX_PAGES_PER_FEED", 50) or 50), 50))
         max_discovered = max(1, int(getattr(user_cfg, "MAX_DISCOVERED_JOBS", 1000) or 1000))
@@ -664,6 +719,7 @@ class NaukriJobScraper:
             max_queue_backlog=max_queue_backlog,
             dry_run=(True if dry_run else None),
             portal="naukri",
+            supervised=supervised,
         )
         prev_discovery = load_discovery_state(uid)
         start_feed_index = int(prev_discovery.get("feed_cursor", 0) or 0)
@@ -687,7 +743,10 @@ class NaukriJobScraper:
             start_feed_index=0 if has_explicit_loc else start_feed_index,
             saved_feed_pages={} if has_explicit_loc else saved_feed_pages,
             target_location=target_location,
+            **({"supervised": True} if supervised else {}),
         )
+        if supervised and (not self.last_session_health.get("healthy") or self.last_discovery_stats.get("blocked_reason")):
+            return stopped(self.last_discovery_stats.get("blocked_reason") or self.last_session_health.get("reason"))
         if not self.last_session_health.get("healthy"):
             return {
                 "status": self.last_session_health.get("reason", "session_expired"),
@@ -711,6 +770,12 @@ class NaukriJobScraper:
             portal_label="Naukri",
         )
 
+        failed_ids = set()
+        if supervised:
+            from src.core.db.store import supervised_failure_ids
+            failed_ids = supervised_failure_ids(uid)
+            unapplied_jobs = [j for j in unapplied_jobs if j["job_id"] not in failed_ids]
+
         # Persist ALL eligible unapplied jobs into SQLite backlog in a single transaction
         prepared_jobs = []
         for job in unapplied_jobs:
@@ -727,6 +792,7 @@ class NaukriJobScraper:
             dry_run=dry_run,
             max_queue_backlog=max_queue_backlog,
             allow_live_promotion=not dry_run,
+            supervised=supervised,
         )
         enqueued_count = int(bulk_res.get("enqueued", 0) or 0)
         backlog_saturated = bool(bulk_res.get("backlog_saturated", False))
@@ -752,7 +818,7 @@ class NaukriJobScraper:
         )
 
         direct_only_opt = kwargs.pop("direct_only", None)
-        direct_only = (not dry_run) if direct_only_opt is None else bool(direct_only_opt)
+        direct_only = supervised or ((not dry_run) if direct_only_opt is None else bool(direct_only_opt))
 
         # Revalidate and rank candidate jobs from BOTH existing SQLite backlog and newly discovered jobs
         queued_rows = list_queue_items(uid, statuses=("queued",))
@@ -838,7 +904,7 @@ class NaukriJobScraper:
             if not dry_run:
                 payload["dry_run"] = False
             jid = qrow.get("job_id")
-            if not jid or jid in seen_candidate_ids:
+            if not jid or jid in seen_candidate_ids or jid in failed_ids:
                 continue
             payload.setdefault("job_id", jid)
             payload.setdefault("title", qrow.get("title", ""))
@@ -872,9 +938,11 @@ class NaukriJobScraper:
             f"Eligible: {len(unapplied_jobs)}. Enqueued: {enqueued_count}. Backlog Candidates: {len(backlog_candidates)}."
         )
 
-        budget = None if dry_run else LiveAttemptBudget(max_jobs_to_apply)
+        budget = None if dry_run else LiveAttemptBudget(max_jobs_to_apply, supervised=supervised)
         apply_queue = backlog_candidates if budget else backlog_candidates[:max_jobs_to_apply]
         apply_engine = NaukriAutoApplyEngine(headless=self.headless, dry_run=dry_run, allow_external_ats=(not direct_only))
+
+        apply_engine.supervised = supervised
 
         async def _apply_one(job: Dict[str, Any]) -> Dict[str, Any]:
             return await apply_engine.apply_to_job(
@@ -897,14 +965,18 @@ class NaukriJobScraper:
             delay_seconds=4.0,
             portal_label="Naukri",
             budget=budget,
+            integrity_check=self._supervised_integrity if supervised else None,
         )
         if budget:
             logger.info(f"[NAUKRI] {source_workflow} attempt summary: {budget.report()}")
 
         quota_after = load_portal_quota_state(uid, "naukri") if not dry_run else {"blocked": False}
         final_status = "quota_blocked" if quota_after.get("blocked") else "cycle_completed"
+        if supervised and budget.stop_reason not in (None, "attempt_limit", "inspection_limit", "time_limit", "quota_blocked"):
+            final_status = "stopped"
         return {
             "status": final_status,
+            "stop_reason": budget.report()["stop_reason"] if budget else None,
             "quota_blocked": bool(quota_after.get("blocked", False)),
             "quota_reason": quota_after.get("reason"),
             "jobs_scraped": len(scraped_jobs),

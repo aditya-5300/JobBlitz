@@ -512,6 +512,36 @@ def _effective_queue_priority(item: JobQueueItem, now: datetime) -> Tuple[int, f
     return (int(item.priority or 0) + aging_bonus, -created.timestamp(), -int(item.id or 0))
 
 
+def _previous_live_failure(session, uid, job_id, app):
+    """Supervised validation must not replay a failed attempt, even from a stale snapshot."""
+    if app is not None:
+        if not app.dry_run and app.status in ("failed", "error"):
+            return True
+        for prior in (app.extra_json or {}).get("previous_history", []):
+            if prior.get("status") in ("failed", "error") and not prior.get("dry_run"):
+                return True
+    failures = session.scalars(select(JobQueueItem.payload_json).where(
+        JobQueueItem.user_id == uid, JobQueueItem.job_id == job_id,
+        JobQueueItem.status.in_(("failed", "error")),
+    ))
+    return any(not (payload or {}).get("dry_run") for payload in failures)
+
+
+def supervised_failure_ids(uid):
+    """Read historical failures without mutating their queue or ledger status."""
+    with get_session() as s:
+        ids = {row.job_id for row in s.scalars(select(ApplicationRecord).where(
+            ApplicationRecord.user_id == uid
+        )) if (not row.dry_run and row.status in ("failed", "error")) or any(
+            h.get("status") in ("failed", "error") and not h.get("dry_run")
+            for h in (row.extra_json or {}).get("previous_history", [])
+        )}
+        ids.update(jid for jid, payload in s.execute(select(JobQueueItem.job_id, JobQueueItem.payload_json).where(
+            JobQueueItem.user_id == uid, JobQueueItem.status.in_(("failed", "error")),
+        )) if not (payload or {}).get("dry_run"))
+        return ids
+
+
 def _protected_live_candidate(s, uid, job_id, app):
     """Recheck live exclusions under the same write lock as enqueue or claim."""
     if app is not None and not app.dry_run:
@@ -728,6 +758,7 @@ def enqueue_jobs_bulk(
     dry_run: Optional[bool] = None,
     max_queue_backlog: int = 1000,
     allow_live_promotion: bool = False,
+    supervised: bool = False,
 ) -> Dict[str, Any]:
     """Enqueue multiple discovered jobs in a single immediate SQLite transaction for high throughput."""
     ensure_user_migrated(uid)
@@ -743,6 +774,11 @@ def enqueue_jobs_bulk(
             jid = job.get("job_id")
             if not jid:
                 continue
+            if supervised:
+                app = s.scalar(select(ApplicationRecord).where(
+                    ApplicationRecord.user_id == uid, ApplicationRecord.job_id == jid))
+                if _previous_live_failure(s, uid, jid, app):
+                    continue
             age_days = job.get("age_days", 0)
             date_unknown = bool(job.get("date_unknown", False))
             priority = int(job.get("priority") or compute_discovery_priority(age_days, date_unknown=date_unknown))
@@ -837,6 +873,7 @@ def requeue_deferred_jobs(
     max_queue_backlog: int = 1000,
     dry_run: Optional[bool] = None,
     portal: Optional[str] = None,
+    supervised: bool = False,
 ) -> int:
     """Atomically and idempotently promote eligible capacity-deferred jobs back into queued status."""
     ensure_user_migrated(uid)
@@ -901,6 +938,8 @@ def requeue_deferred_jobs(
             if portal_filter and str(row.portal or "").strip().lower() != portal_filter:
                 continue
             row_dry = bool((row.payload_json or {}).get("dry_run", True))
+            if supervised and _previous_live_failure(s, uid, row.job_id, app_by_jid.get(row.job_id)):
+                continue
             block_reason = _deferred_block_reason(
                 row,
                 row_dry=row_dry,
@@ -1032,6 +1071,7 @@ def claim_specific_job(
     dry_run: Optional[bool] = None,
     allow_live_promotion: bool = False,
     require_queued: bool = False,
+    supervised: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim a specific job_id without blocking other jobs, enforcing mode separation."""
     ensure_user_migrated(uid)
@@ -1059,7 +1099,9 @@ def claim_specific_job(
                 JobQueueItem.status.in_(("queued", "leased")),
             )
         ).scalar_one_or_none()
-        if require_queued:
+        if supervised and _previous_live_failure(s, uid, job_id, app_row):
+            return None
+        if require_queued or supervised:
             # A concurrent cycle can finish or defer work after discovery. Never
             # create a replacement lease from that stale candidate snapshot.
             if active is None or active.status != "queued" or active.portal != portal:

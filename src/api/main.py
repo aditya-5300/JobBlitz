@@ -226,6 +226,7 @@ class NaukriApplyRequest(BaseModel):
 
 
 class ScrapeAndApplyRequest(BaseModel):
+    supervised: bool = False
     limit: int = Field(default=5, ge=1, le=100)
     max_age_days: int = Field(default=30, ge=1, le=30)
     location: str = ""
@@ -341,7 +342,7 @@ async def get_system_status():
         "gulf_time_gst": now_gst.strftime("%H:%M:%S GST"),
         "gulf_window_active": gulf_active,
         "playwright_headless": settings.HEADLESS,
-        "naukri_authenticated": naukri_mgr.has_session(),
+        "naukri_authenticated": bool(naukri_mgr.get_sso_info().get("authenticated")),
         "naukri_sso": naukri_mgr.get_sso_info(),
         "bayt_authenticated": bayt_mgr.has_session(),
         "bayt_sso": bayt_mgr.get_sso_info(),
@@ -767,6 +768,7 @@ async def _execute_scrape_and_apply(
     dry_run: bool,
     excluded_companies: Optional[List[str]] = None,
     portals: Optional[List[str]] = None,
+    supervised: bool = False,
 ) -> Dict[str, Any]:
     # Default to naukri only if no portals specified
     if not portals:
@@ -801,6 +803,7 @@ async def _execute_scrape_and_apply(
             dry_run=dry_run,
             target_location=location,
             excluded_companies=excluded_companies,
+            **({"supervised": True} if supervised else {}),
         )
         all_results["naukri"] = res
         total_scraped += res.get("jobs_scraped", 0)
@@ -902,7 +905,8 @@ async def _execute_scrape_and_apply(
             all_results["hirist"] = {"status": "error", "message": str(e)}
 
     return {
-        "status": "cycle_completed",
+        "status": all_results["naukri"]["status"] if supervised else "cycle_completed",
+        "stop_reason": all_results.get("naukri", {}).get("stop_reason") or (all_results.get("naukri", {}).get("status") if supervised else None),
         "portals_run": selected,
         "jobs_scraped": total_scraped,
         "already_applied_skipped": total_skipped,
@@ -938,6 +942,8 @@ def _sanitized_error_response(exc: Exception, context: str, status_code: int = 5
 async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
     """Scrape selected job portals and apply concurrently using SQLite job-level leases."""
     active_portals = req.portals or ["naukri"]
+    if req.supervised and (req.dry_run or active_portals != ["naukri"]):
+        return JSONResponse(status_code=422, content={"status": "error", "message": "Supervision requires Live Batch Apply with only Naukri selected."})
     logger.info(
         f"API Route: POST /api/scrape-and-apply | Portals: {active_portals} | Limit: {req.limit} | "
         f"Location: {req.location} | DryRun: {req.dry_run} | ExcludedCompanies: {req.excluded_companies}"
@@ -951,6 +957,7 @@ async def scrape_and_apply_api(req: ScrapeAndApplyRequest):
             req.dry_run,
             req.excluded_companies,
             active_portals,
+            req.supervised,
         )
         return result
     except Exception as e:
@@ -1680,13 +1687,15 @@ async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
                 operator_authorized=True,
             )
             return {
-                "status": "blocked",
-                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+                "status": "blocked" if probe.get("verified") or load_portal_quota_state(uid, "naukri").get("blocked") else "unverified",
+                "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked") or probe.get("reason") == "daily_quota_expired"),
+                "reason": probe.get("reason"),
                 "verified": bool(probe.get("verified", False)),
                 "message": probe.get("message"),
             }
-        except Exception as e:
-            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+        except Exception:
+            return JSONResponse(status_code=503, content={"status": "unverified", "verified": False,
+                                                           "message": "Unable to verify Naukri quota."})
 
     ok_url, norm_url, canonical_jid, url_err = _validate_naukri_probe_url(body.probe_url)
     if not ok_url or not norm_url or not canonical_jid:

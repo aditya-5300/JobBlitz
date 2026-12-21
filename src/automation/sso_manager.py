@@ -220,13 +220,16 @@ class SSOManager:
         if self.info_file.exists():
             try:
                 with open(self.info_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    info = json.load(f)
+                    if self.platform == "naukri" and not (info.get("verified_document") and self.has_session()):
+                        info["authenticated"] = False
+                    return info
             except Exception:
                 pass
         return {
             "platform": self.platform,
             "platform_name": self.config["name"],
-            "authenticated": self.has_session(),
+            "authenticated": self.platform != "naukri" and self.has_session(),
             "candidate_name": "Unknown",
             "email": "",
             "auth_type": "SSO",
@@ -368,6 +371,15 @@ class SSOManager:
             # Settle navigation and tokens
             await asyncio.sleep(3)
 
+            if self.platform == "naukri":
+                from src.automation.naukri_access import page_health, watch_account_responses
+                watch_account_responses(active_auth_page)
+                navigation = await active_auth_page.goto(self.config["profile_url"], wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(2)
+                health = await page_health(active_auth_page, navigation)
+                if not health["healthy"]:
+                    return {"status": health["reason"], "authenticated": False, "message": health["message"]}
+
             # Save full Playwright storage state (cookies + localStorage origins)
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             await context.storage_state(path=str(self.state_file))
@@ -380,7 +392,7 @@ class SSOManager:
 
             try:
                 # Navigate to profile page if not already there to inspect DOM
-                if self.config["profile_url"] not in active_auth_page.url:
+                if self.platform != "naukri" and self.config["profile_url"] not in active_auth_page.url:
                     logger.info(f"Navigating to profile to read SSO candidate data: {self.config['profile_url']}")
                     await active_auth_page.goto(self.config["profile_url"], wait_until="domcontentloaded", timeout=30000)
                     await asyncio.sleep(2)
@@ -432,6 +444,7 @@ class SSOManager:
                 "platform": self.platform,
                 "platform_name": self.config["name"],
                 "authenticated": True,
+                "verified_document": self.platform == "naukri",
                 "auth_type": "SSO (Google / LinkedIn)",
                 "candidate_name": candidate_name,
                 "email": candidate_email or settings.GMAIL_USER_EMAIL,
@@ -496,15 +509,26 @@ class SSOManager:
             page = await context.new_page()
 
             logger.info(f"Verifying SSO session for [{self.config['name']}] at {self.config['profile_url']}...")
-            await page.goto(self.config["profile_url"], wait_until="domcontentloaded", timeout=45000)
+            if self.platform == "naukri":
+                from src.automation.naukri_access import watch_account_responses
+                watch_account_responses(page)
+            navigation = await page.goto(self.config["profile_url"], wait_until="domcontentloaded", timeout=45000)
             await asyncio.sleep(2)
 
             curr_url = page.url.lower()
             is_valid = not ("login" in curr_url or "nlogin" in curr_url)
 
+            health = None
+            if self.platform == "naukri":
+                from src.automation.naukri_access import page_health
+                health = await page_health(page, navigation)
+                is_valid = health["healthy"]
+
             # Update info
             current_info = self.get_sso_info()
             current_info["authenticated"] = is_valid
+            if self.platform == "naukri":
+                current_info["verified_document"] = is_valid
             current_info["last_verified_at"] = datetime.now().isoformat()
 
             if is_valid:
@@ -539,12 +563,18 @@ class SSOManager:
             return {
                 "platform": self.platform,
                 "authenticated": is_valid,
-                "status": "valid" if is_valid else "expired",
+                "status": "valid" if is_valid else (health["reason"] if health else "expired"),
                 "sso_info": current_info,
-                "message": f"SSO session is {'ACTIVE and VALID' if is_valid else 'EXPIRED. Please re-authenticate'}.",
+                "message": health["message"] if health else f"SSO session is {'ACTIVE and VALID' if is_valid else 'EXPIRED. Please re-authenticate'}.",
             }
 
         except Exception as e:
+            if self.platform == "naukri":
+                info = self.get_sso_info()
+                info.update(authenticated=False, verified_document=False)
+                self.save_sso_info(info)
+                return {"platform": self.platform, "authenticated": False, "status": "network_error",
+                        "message": "Could not verify Naukri access."}
             logger.error(f"Error verifying session for {self.platform}: {e}")
             return {
                 "platform": self.platform,
@@ -578,7 +608,9 @@ class SSOManager:
             write_json_atomic(self.state_file, normalized_state)
 
             info = self.get_sso_info()
-            info["authenticated"] = True
+            info["authenticated"] = self.platform != "naukri"
+            if self.platform == "naukri":
+                info["verified_document"] = False
             info["auth_type"] = "Imported SSO State"
             info["cookies_count"] = len(normalized_state.get("cookies", []))
             info["last_authenticated_at"] = datetime.now().isoformat()

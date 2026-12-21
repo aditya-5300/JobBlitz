@@ -147,7 +147,8 @@ async def run_with_lease_heartbeat(
 class LiveAttemptBudget:
     """One sequential live workflow. Never cancel a submission to meet a deadline."""
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, *, supervised=False):
+        self.supervised = supervised
         self.limit = max(0, limit)
         self.inspection_limit = min(5 * self.limit, self.limit + 25)
         self.deadline = time.monotonic() + 900
@@ -189,6 +190,17 @@ class LiveAttemptBudget:
                 self.attempted -= 1
         if reason == "auth_required":
             self.stop_reason = reason
+        if self.supervised:
+            if status == "uncertain":
+                self.stop_reason = "uncertain"
+            elif result.get("error_type") in ("session_expired", "access_denied", "challenge",
+                                               "invalid_response", "auth_unverified", "rate_limited"):
+                self.stop_reason = "auth_required"
+            elif reason in ("identity_mismatch", "redirect_mismatch", "external_unverified",
+                            "missing_company_metadata", "ambiguous_company_metadata", "integrity_error"):
+                self.stop_reason = "integrity_error"
+            elif status == "failed" and not self.stop_reason:
+                self.stop_reason = "failed"
 
     def report(self):
         return {
@@ -219,6 +231,7 @@ async def execute_leased_apply_cycle(
     portal_label: Optional[str] = None,
     bypass_quota_guard: bool = False,
     budget: Optional[LiveAttemptBudget] = None,
+    integrity_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """Enqueue, claim job-level leases, run apply_fn, and release leases safely."""
     uid = get_user_id()
@@ -231,6 +244,9 @@ async def execute_leased_apply_cycle(
     try:
         for idx, job in enumerate(apply_queue):
             if budget and budget.stopped():
+                break
+            if budget and budget.supervised and (not integrity_check or not integrity_check()):
+                budget.stop_reason = "integrity_error"
                 break
             if is_shutting_down():
                 if budget:
@@ -276,6 +292,7 @@ async def execute_leased_apply_cycle(
                 dry_run=dry_run,
                 allow_live_promotion=not dry_run,
                 require_queued=budget is not None,
+                supervised=bool(budget and budget.supervised),
             )
             if claim is None:
                 if budget:
@@ -436,6 +453,8 @@ async def execute_leased_apply_cycle(
 
                 if budget:
                     budget.finish(res, status)
+                    if budget.supervised and not integrity_check():
+                        budget.stop_reason = "integrity_error"
                     if budget.stopped():
                         break
                 if is_shutting_down():
