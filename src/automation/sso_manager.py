@@ -242,11 +242,11 @@ class SSOManager:
         """Persist SSO profile and metadata to disk."""
         write_json_atomic(self.info_file, info)
 
-    async def bootstrap_sso_session(self, timeout_seconds: int = 300) -> Dict[str, Any]:
+    async def bootstrap_sso_session(self, timeout_seconds: int = 300, *, cancel=None) -> Dict[str, Any]:
         """Interactive login. Naukri uses its normal sign-in page and explicit verification."""
         if self.platform == "naukri":
             from src.automation.naukri_login import authenticate
-            return await authenticate(self, interactive=True, timeout=timeout_seconds)
+            return await authenticate(self, interactive=True, timeout=timeout_seconds, cancel=cancel)
         logger.info(f"==================================================")
         logger.info(f"Launching SSO Interactive Login for [{self.config['name']}]")
         logger.info(f"Login URL: {self.config['login_url']}")

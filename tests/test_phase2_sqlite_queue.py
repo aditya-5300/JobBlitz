@@ -250,3 +250,5 @@ from tests.test_naukri_supervised import SupervisedNaukriTests  # noqa: E402,F40
 
 if __name__ == "__main__":
     unittest.main()
+
+from tests.test_naukri_reconnect import ReconnectTests  # noqa: E402,F401

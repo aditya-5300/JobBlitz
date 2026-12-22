@@ -119,8 +119,8 @@ class NaukriSessionTests(unittest.TestCase):
         for interactive in (True, False):
             page = MagicMock()
             page.goto = AsyncMock(return_value=response(403))
-            ctx = AsyncMock()
-            result = asyncio.run(_check(page, ctx, self.manager.config, interactive, 1))
+            ctx = MagicMock(storage_state=AsyncMock())
+            result = asyncio.run(_check(page, ctx, self.manager.config, interactive, 1, expected=self.email))
             self.assertEqual(result[:2], ("access_denied", 403))
             page.goto.assert_awaited_once()
             ctx.storage_state.assert_not_called()
@@ -195,7 +195,7 @@ class NaukriSessionTests(unittest.TestCase):
 
                 await ctx.route("**/*", route)
                 page = await ctx.new_page()
-                reason, code, _, identity = await _check(page, ctx, self.manager.config, False, 1)
+                reason, code, _, identity = await _check(page, ctx, self.manager.config, False, 10, expected=self.email)
                 self.assertEqual((reason, code, identity[0]), ("valid", 200, self.email))
                 page._naukri_expected = "wrong"
                 self.assertEqual((await page_health(page))["reason"], "account_mismatch")

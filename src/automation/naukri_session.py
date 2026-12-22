@@ -27,7 +27,18 @@ MESSAGES = {
     "network_error": "Unable to verify Naukri access. No session replaced.",
     "challenge": "Naukri requires manual verification.",
     "rate_limited": "Naukri limited access. No automatic retry.",
-    "timeout": "Sign-in was cancelled or timed out. Previous session retained.",
+    "timeout": "Sign-in deadline reached. Reconnect and complete sign-in within five minutes.",
+    "browser_closed": "Browser closed before verification. Keep the browser open until JobBlitz finishes.",
+    "tab_closed": "Sign-in tab closed without a trusted replacement. Keep the sign-in tab open.",
+    "cancelled": "Verification cancelled. Previous session retained.",
+    "profile_timeout": "Profile did not finish loading. Check that your Naukri profile opens normally.",
+    "untrusted_url": "Expected Naukri profile not reached. Check the sign-in destination.",
+    "identity_missing": "No confirmed account ID on the profile. Check your Naukri profile.",
+    "email_missing": "Profile email missing or masked. Check your registered Naukri email.",
+    "owner_missing": "Set your email in the JobBlitz profile before reconnecting.",
+    "cookie_invalid": "Sign-in data could not be validated. Previous session retained.",
+    "save_failed": "Verified session could not be saved. Check local storage permissions.",
+    "already_running": "A Naukri check is in progress. Wait for the current result.",
     "stale": "Session changed during verification. Outdated result discarded.",
 }
 
@@ -139,6 +150,8 @@ class NaukriSession:
             if reason not in MESSAGES or reason == "valid":
                 reason = "auth_unverified"
         return {"platform": "naukri", "authenticated": reason == "valid", "status": reason,
+                "stage": note.get("stage") if note else ("saved" if reason == "valid" else "cookies"),
+                "tab_replaced": bool((note or meta).get("tab_replaced")),
                 "cookie_status": cookies, "message": MESSAGES[reason],
                 "last_verified_at": meta.get("time"), "last_checked_at": note.get("time") or meta.get("time"),
                 "http_status": note.get("http_status") if note else (200 if meta.get("time") else None)}
@@ -159,7 +172,7 @@ class NaukriSession:
                     origins.append(origin)
         return {"cookies": cookies, "origins": origins}
 
-    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None):
+    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None, stage=None, tab_replaced=False):
         """Compare and swap. A failed check only updates diagnostics."""
         with _writer(self.path):
             current, active, previous = self.snapshot()
@@ -171,16 +184,19 @@ class NaukriSession:
                 expected = self.email()
                 email, account = identity or ("", "")
                 cookies = cookie_status(state)
+                stage = "ownership"
                 if not expected or not email or not account:
                     reason = "auth_unverified"
                 elif email.strip().casefold() != expected or meta.get("account", account) != account:
                     reason = "account_mismatch"
                 elif cookies != "current":
-                    reason = cookies
+                    stage = "cookies"
+                    reason = "cookie_invalid" if cookies == "auth_unverified" else cookies
                 else:
                     data = self.storage(state)
                     data["_verified"] = {"owner": digest([self.uid, expected]), "account": account,
-                                         "generation": uuid4().hex, "time": now, "stamp": digest(data)}
+                                         "generation": uuid4().hex, "time": now, "stamp": digest(data),
+                                         "tab_replaced": tab_replaced}
                     if "pending" in previous:
                         write_json_atomic(self.note, {k: v for k, v in previous.items() if k != "pending"})
                     write_json_atomic(self.path, data)
@@ -189,6 +205,8 @@ class NaukriSession:
                 reason = "auth_unverified"
             note = {"generation": meta.get("generation"), "revision": uuid4().hex, "time": now,
                     "reason": reason, "http_status": http_status}
+            if stage:
+                note.update(stage=stage, tab_replaced=tab_replaced)
             if pending is not None:
                 note["pending"] = self.storage(pending)
             write_json_atomic(self.note, note)

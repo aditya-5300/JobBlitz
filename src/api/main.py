@@ -5,11 +5,12 @@ import json
 import os
 import sys
 import time
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import pytz
-from fastapi import FastAPI, Request, UploadFile, File
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -1851,6 +1852,7 @@ async def get_sso_status_api():
     """Retrieve active SSO authentication status, candidate names, and cookie counts for all platforms."""
     return {
         "naukri": {**SSOManager("naukri").get_sso_info(),
+                   "cancellable": user_id() in _reconnect_cancel,
                    "connecting": (user_id(), "naukri") in _active_sso_tasks},
         "bayt": SSOManager("bayt").get_sso_info(),
         "indeed": SSOManager("indeed").get_sso_info(),
@@ -1860,32 +1862,48 @@ async def get_sso_status_api():
     }
 
 
-_active_sso_tasks: Dict[str, asyncio.Task] = {}
+_active_sso_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
+_reconnect_cancel = {}
+
+
+@app.post("/api/sso/naukri/cancel")
+async def cancel_naukri_reconnect():
+    event = _reconnect_cancel.get(user_id())
+    if event:
+        event.set()
+    return {"status": "cancelling" if event else "idle"}
 
 
 async def _background_sso_bootstrap(platform: str, timeout: int) -> None:
     """Execute interactive SSO login in background without blocking the HTTP response."""
     try:
         logger.info(f"[SSO-BOOTSTRAP] Launching visible browser for [{platform}] (timeout={timeout}s)...")
-        res = await safe_playwright_exec(_exec_sso_bootstrap, platform, timeout)
+        res = await safe_playwright_exec(_exec_sso_bootstrap, platform, timeout,
+                                         _reconnect_cancel.get(user_id()))
         logger.info(f"[SSO-BOOTSTRAP] Completed for [{platform}]: {res.get('status')} - {res.get('message')}")
-    except Exception as e:
-        logger.error(f"[SSO-BOOTSTRAP] Error during [{platform}] interactive login: {e}", exc_info=True)
+    except Exception:
+        logger.error("[SSO-BOOTSTRAP] Interactive sign-in failed")
     finally:
+        if platform == "naukri":
+            _reconnect_cancel.pop(user_id(), None)
         _active_sso_tasks.pop((user_id(), platform), None)
 
 
-async def _exec_sso_bootstrap(platform: str, timeout: int) -> Dict[str, Any]:
+async def _exec_sso_bootstrap(platform: str, timeout: int, cancel=None) -> Dict[str, Any]:
     mgr = SSOManager(platform)
+    if platform == "naukri":
+        return await mgr.bootstrap_sso_session(timeout_seconds=timeout, cancel=cancel)
     return await mgr.bootstrap_sso_session(timeout_seconds=timeout)
 
 
 @app.post("/api/sso/bootstrap")
 async def run_sso_bootstrap_api(req: SSOBootstrapRequest):
     """Start interactive portal sign-in for the current user."""
-    logger.info(f"Triggering interactive SSO bootstrap for [{req.platform}] (timeout: {req.timeout_seconds}s)...")
+    if req.platform.lower() not in SSOManager.PLATFORM_CONFIGS:
+        raise HTTPException(status_code=400, detail="Unsupported portal")
 
     # If already running for this platform, notify client
+    req.platform = req.platform.lower()
     task_key = (user_id(), req.platform)
     if task_key in _active_sso_tasks and not _active_sso_tasks[task_key].done():
         return {
@@ -1895,6 +1913,8 @@ async def run_sso_bootstrap_api(req: SSOBootstrapRequest):
         }
 
     # Launch in background async task using safe_playwright_exec (works on Windows & Linux)
+    if req.platform == "naukri":
+        _reconnect_cancel[user_id()] = threading.Event()
     task = asyncio.create_task(_background_sso_bootstrap(req.platform, req.timeout_seconds))
     _active_sso_tasks[task_key] = task
 
@@ -1913,10 +1933,20 @@ async def _exec_sso_verify(platform: str) -> Dict[str, Any]:
 
 @app.post("/api/sso/verify")
 async def run_sso_verify_api(req: SSOVerifyRequest):
-    """Headless verification of saved SSO session state."""
-    logger.info(f"Triggering headless SSO session verification for [{req.platform}]...")
-    result = await safe_playwright_exec(_exec_sso_verify, req.platform)
-    return result
+    """Verify saved state once, sharing the reconnect admission guard."""
+    if req.platform.lower() not in SSOManager.PLATFORM_CONFIGS:
+        raise HTTPException(status_code=400, detail="Unsupported portal")
+    if req.platform.lower() != "naukri":
+        return await safe_playwright_exec(_exec_sso_verify, req.platform)
+    key = (user_id(), "naukri")
+    if key in _active_sso_tasks:
+        return {"status": "already_running", "authenticated": False,
+                "message": "A Naukri check is in progress. Wait for the current result."}
+    _active_sso_tasks[key] = asyncio.current_task()
+    try:
+        return await safe_playwright_exec(_exec_sso_verify, "naukri")
+    finally:
+        _active_sso_tasks.pop(key, None)
 
 
 @app.post("/api/sso/import")

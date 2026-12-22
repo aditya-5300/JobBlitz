@@ -1327,8 +1327,9 @@
                                 <i class="fa-brands fa-google text-sm"></i>
                                 <span>Reconnect manually on Naukri</span>
                             </button>
+                            <button hidden id="cancel-naukri" class="text-xs text-amber-300" onclick="cancelReconnect()">Cancel reconnect</button>
                             <div class="flex space-x-2">
-                                <button onclick="verifySso('naukri')" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-lg text-[11px] font-medium flex items-center justify-center space-x-1.5 transition">
+                                <button id="verify-naukri" onclick="verifySso('naukri')" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-lg text-[11px] font-medium flex items-center justify-center space-x-1.5 transition">
                                     <i class="fa-solid fa-arrows-rotate text-blue-400"></i>
                                     <span>Verify Session Health</span>
                                 </button>
@@ -2004,6 +2005,67 @@
             }
         }
 
+        let latestNaukri = null;
+        function renderNaukri(info) {
+            if (!latestNaukri || (info.last_checked_at || '') >= (latestNaukri.last_checked_at || '')) {
+                latestNaukri = info;
+            }
+            const pill = document.getElementById('naukri-session-pill');
+            pill.textContent = latestNaukri.status.replaceAll('_', ' ');
+            pill.className = 'text-xs px-2 py-1 rounded-full ' +
+                (latestNaukri.authenticated ? 'text-emerald-400' : 'text-amber-400');
+            document.getElementById('naukri-session-detail').textContent = latestNaukri.message;
+            const checked = latestNaukri.last_checked_at;
+            document.getElementById('naukri-last-check').textContent = checked
+                ? 'Last check ' + new Date(checked).toLocaleString() +
+                  (latestNaukri.stage ? ' / ' + latestNaukri.stage : '') +
+                  (latestNaukri.tab_replaced ? ' / switched tabs' : '') : 'No verified check yet';
+            return latestNaukri;
+        }
+
+        async function cancelReconnect() {
+            const res = await fetch('/api/sso/naukri/cancel', {method: 'POST'});
+            if (!res.ok) alert('Unable to cancel. Check the current sign-in status.');
+        }
+
+        async function checkNaukri(interactive) {
+            const login = document.getElementById('btn-naukri-sso');
+            const verify = document.getElementById('verify-naukri');
+            const cancel = document.getElementById('cancel-naukri');
+            if (login.disabled || verify.disabled) return;
+            const original = login.innerHTML;
+            login.disabled = verify.disabled = true;
+            login.textContent = interactive ? 'Complete sign-in and keep Edge open' : 'Checking session...';
+            try {
+                const res = await fetch(interactive ? '/api/sso/bootstrap' : '/api/sso/verify', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({platform: 'naukri', timeout_seconds: 300})
+                });
+                if (!res.ok) throw Error();
+                const outcome = await res.json();
+                for (let i = 0; i < 130; i++) {
+                    const status = await fetch('/api/sso/status', {cache: 'no-store'});
+                    if (!status.ok) throw Error();
+                    const info = (await status.json()).naukri;
+                    cancel.hidden = !info.cancellable;
+                    if (!info.connecting) {
+                        renderNaukri(info);
+                        await fetchStatus();
+                        if (outcome.status === 'save_failed') alert(outcome.message);
+                        return;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 3000));
+                }
+                alert('Check still running. Refresh the dashboard for the latest result.');
+            } catch {
+                alert('Unable to read sign-in status. Refresh the dashboard before trying again.');
+            } finally {
+                login.disabled = verify.disabled = false;
+                cancel.hidden = true;
+                login.innerHTML = original;
+            }
+        }
+
         async function fetchStatus() {
             try {
                 const res = await fetch('/api/status');
@@ -2027,6 +2089,8 @@
                     }
                 };
 
+                data.naukri_sso = renderNaukri(data.naukri_sso);
+                data.naukri_authenticated = data.naukri_sso.authenticated;
                 updateBadge('naukri', data.naukri_authenticated, data.naukri_sso);
                 const quota = data.naukri_quota_status || 'UNKNOWN';
                 document.getElementById('naukri-quota').textContent = {
@@ -2034,9 +2098,6 @@
                     BLOCKED: 'Daily quota blocked. Live applications paused.',
                     UNKNOWN: 'Daily quota unknown. Sign-in alone does not confirm capacity.'
                 }[quota];
-                document.getElementById('naukri-session-detail').textContent = data.naukri_sso.message;
-                const checked = data.naukri_sso.last_checked_at;
-                document.getElementById('naukri-last-check').textContent = checked ? 'Last check ' + new Date(checked).toLocaleString() : 'No verified check yet';
                 updateBadge('indeed', data.indeed_authenticated, data.indeed_sso);
                 updateBadge('cutshort', data.cutshort_authenticated, data.cutshort_sso);
                 updateBadge('wellfound', data.wellfound_authenticated, data.wellfound_sso);
@@ -2171,9 +2232,7 @@
                     }
                 };
 
-                updatePortalCard('naukri', data.naukri_sso.authenticated, data.naukri_sso);
-                document.getElementById('naukri-session-pill').textContent = data.naukri_sso.status.replaceAll('_', ' ');
-                document.getElementById('naukri-session-detail').textContent = data.naukri_sso.message;
+                renderNaukri(data.naukri_sso);
                 updatePortalCard('bayt', data.bayt_has_session, data.bayt_sso);
                 updatePortalCard('indeed', data.indeed_has_session, data.indeed_sso);
                 updatePortalCard('cutshort', data.cutshort_has_session, data.cutshort_sso);
@@ -2190,6 +2249,7 @@
         }
 
         async function launchSso(platform) {
+            if (platform === 'naukri') return checkNaukri(true);
             const btn = document.getElementById(`btn-${platform}-sso`);
             const origHtml = btn.innerHTML;
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>Edge Launched! Complete SSO in window...</span>';
@@ -2213,15 +2273,6 @@
                         const sRes = await fetch('/api/sso/status');
                         const sData = await sRes.json();
                         const pInfo = sData[platform];
-                        if (platform === 'naukri' && pInfo && !pInfo.connecting) {
-                            clearInterval(pollInterval);
-                            btn.innerHTML = origHtml;
-                            btn.disabled = false;
-                            loadPortalSettings();
-                            fetchStatus();
-                            alert(pInfo.message);
-                            return;
-                        }
                         if (pInfo && pInfo.authenticated && pInfo.candidate_name && pInfo.candidate_name !== 'Unknown') {
                             clearInterval(pollInterval);
                             alert(`🎉 Success! Authenticated to ${platform.toUpperCase()} as ${pInfo.candidate_name}! Session cookies and profile saved.`);
@@ -2232,7 +2283,7 @@
                         }
                     } catch (e) {}
 
-                    if (attempts > (platform === "naukri" ? 130 : 60)) {
+                    if (attempts > 60) {
                         clearInterval(pollInterval);
                         btn.innerHTML = origHtml;
                         btn.disabled = false;
@@ -2265,6 +2316,7 @@
         }
 
         async function verifySso(platform) {
+            if (platform === 'naukri') return checkNaukri(false);
             try {
                 const res = await fetch('/api/sso/verify', {
                     method: 'POST',
