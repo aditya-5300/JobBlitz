@@ -43,6 +43,7 @@ class _Attempt:
         self.context = context
         self.original = page
         self.expected = expected
+        self.email_result = None
         self.account = account
         self.ready_until = None
         self.stage = "login"
@@ -107,6 +108,9 @@ async def _read_profile(attempt, page, config, interactive):
                 if attempt.account:
                     page._naukri_expected = attempt.account
                 health = await page_health(page)
+                attempt.email_result = vars(page).get("_naukri_email_result")
+                if attempt.email_result == "conflicting":
+                    attempt.stage = "email"
                 if page.is_closed() and health["reason"] == "network_error":
                     return _fail("tab_closed")
                 if health["reason"] not in ("ok", "auth_unverified", "invalid_response"):
@@ -121,6 +125,7 @@ async def _read_profile(attempt, page, config, interactive):
                         if not attempt.expected:
                             return _fail("owner_missing", code)
                         if email.strip().casefold() != attempt.expected:
+                            attempt.email_result = "mismatched"
                             return _fail("account_mismatch", code)
                         break
                     missing = "email_missing"
@@ -137,6 +142,7 @@ async def _read_profile(attempt, page, config, interactive):
     if vars(page).get("_naukri_document") is not response or not _profile(page):
         return _fail("invalid_response", code)
     final = await page_health(page)
+    attempt.email_result = vars(page).get("_naukri_email_result")
     if not _profile(page) or vars(page).get("_naukri_document") is not response:
         return _fail("invalid_response", code)
     if not final["healthy"]:
@@ -144,6 +150,8 @@ async def _read_profile(attempt, page, config, interactive):
     if page.is_closed():
         return _fail("tab_closed")
     if identity != page._naukri_identity:
+        if page._naukri_identity[0] and identity[0] != page._naukri_identity[0]:
+            attempt.email_result = "mismatched"
         return _fail("account_mismatch", code)
     return "valid", code, state, identity
 
@@ -212,7 +220,7 @@ async def _check(page, context, config, interactive, timeout, *, expected, accou
         stop.cancel()
         await asyncio.gather(task, stop, return_exceptions=True)
         if diagnostic is not None:
-            diagnostic.update(stage=attempt.stage, tab_replaced=attempt.replaced)
+            diagnostic.update(stage=attempt.stage, tab_replaced=attempt.replaced, email_result=attempt.email_result)
 
 
 async def authenticate(manager, *, interactive, timeout=300, cancel=None):
@@ -269,7 +277,7 @@ async def _authenticate(manager, session, interactive, timeout, cancel):
         diagnostic["stage"] = "saved"
     elif reason in ("session_partial", "session_expired", "session_missing", "cookie_invalid") and diagnostic["stage"] == "persistence":
         diagnostic["stage"] = "cookies"
-    logger.info("[NAUKRI-AUTH] mode={} stage={} result={} http={} switched_tab={}",
+    logger.info("[NAUKRI-AUTH] mode={} stage={} result={} http={} switched_tab={} email_result={}",
                 "reconnect" if interactive else "verify", diagnostic["stage"], reason, code,
-                diagnostic["tab_replaced"])
+                diagnostic["tab_replaced"], diagnostic.get("email_result"))
     return _result(reason, interactive, code, diagnostic)

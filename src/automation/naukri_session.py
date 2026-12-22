@@ -43,6 +43,17 @@ MESSAGES = {
 }
 
 
+EMAIL_DETAILS = {
+    "absent": "No registered email field was found on the profile.",
+    "empty": "The registered email field stayed empty.",
+    "masked": "Naukri showed a masked email. A full address is required.",
+    "unsupported": "The profile contact format could not be verified.",
+    "conflicting": "Naukri returned conflicting account emails. Verification stopped.",
+    "mismatched": "The registered email differs from your JobBlitz profile email.",
+    "extracted": "Full email extracted.",
+}
+
+
 def cookie_status(state):
     if not isinstance(state, dict) or not state.get("cookies"):
         return "session_missing"
@@ -149,10 +160,17 @@ class NaukriSession:
             reason = note.get("reason", "auth_unverified")
             if reason not in MESSAGES or reason == "valid":
                 reason = "auth_unverified"
+        email_result = note.get("email_result") if note else ("extracted" if reason == "valid" else None)
+        if not isinstance(email_result, str) or email_result not in EMAIL_DETAILS:
+            email_result = None
+        message = MESSAGES[reason]
+        if reason in ("email_missing", "account_mismatch") and email_result and email_result != "extracted":
+            message = EMAIL_DETAILS[email_result]
         return {"platform": "naukri", "authenticated": reason == "valid", "status": reason,
                 "stage": note.get("stage") if note else ("saved" if reason == "valid" else "cookies"),
+                "email_result": email_result,
                 "tab_replaced": bool((note or meta).get("tab_replaced")),
-                "cookie_status": cookies, "message": MESSAGES[reason],
+                "cookie_status": cookies, "message": message,
                 "last_verified_at": meta.get("time"), "last_checked_at": note.get("time") or meta.get("time"),
                 "http_status": note.get("http_status") if note else (200 if meta.get("time") else None)}
 
@@ -172,7 +190,7 @@ class NaukriSession:
                     origins.append(origin)
         return {"cookies": cookies, "origins": origins}
 
-    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None, stage=None, tab_replaced=False):
+    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None, stage=None, tab_replaced=False, email_result=None):
         """Compare and swap. A failed check only updates diagnostics."""
         with _writer(self.path):
             current, active, previous = self.snapshot()
@@ -207,6 +225,8 @@ class NaukriSession:
                     "reason": reason, "http_status": http_status}
             if stage:
                 note.update(stage=stage, tab_replaced=tab_replaced)
+            if email_result in EMAIL_DETAILS:
+                note["email_result"] = email_result
             if pending is not None:
                 note["pending"] = self.storage(pending)
             write_json_atomic(self.note, note)

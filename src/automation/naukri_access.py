@@ -75,12 +75,122 @@ def watch_account_responses(page):
             page.on("requestfailed", finished)
 
 
-def _identity(info):
+def _account_id(info):
     key = next((info.get(k) for k in ("profileId", "resId", "userId", "encId") if info.get(k)), "")
-    email = info.get("email") or info.get("emailId") or ""
     if type(key) not in (str, int) or not str(key).strip():
-        return "", ""
-    return (email if isinstance(email, str) else ""), hashlib.sha256(str(key).strip().encode()).hexdigest()
+        return ""
+    return hashlib.sha256(str(key).strip().encode()).hexdigest()
+
+
+# Only inspect the authenticated profile contact controls. The two verification
+# icons have different wrappers. Never use a generic .email or search body text.
+_PROFILE_FIELDS = r"""() => {
+    const states = [window.__INITIAL_STATE__, window.__NUXT__].filter(Boolean);
+    const profiles = [];
+    for (const state of states) {
+        for (const u of [state.user, state.userDetails, state.dashBoard, state.profile]) {
+            if (!u || typeof u !== 'object') continue;
+            profiles.push({profileId:u.profileId, resId:u.resId, userId:u.userId,
+                           encId:u.encId, email:u.email, emailId:u.emailId});
+        }
+    }
+    const fields = [];
+    const result = {profiles, fields, unsupported:false};
+    if (!/^\/mnjuser\/profile\/?$/.test(location.pathname)) return result;
+
+    const excluded = 'article,aside,footer,button,a,input,textarea,select,form,[contenteditable],' +
+        '[role="dialog"],[role="link"],[role="button"],[onclick],[class*="recruit" i],' +
+        '[id*="recruit" i],[class*="contact-card" i],[class*="contactCard" i],[class*="employer" i]';
+    const visible = e => {
+        if (!e.getClientRects().length || e.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
+        for (let node = e; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.visibility !== 'visible' || Number(style.opacity) === 0 ||
+                style.display === 'none' || style.contentVisibility === 'hidden') return false;
+        }
+        return true;
+    };
+    const icon = '.icon[aria-label="Verified"]';
+    const phone = [...document.querySelectorAll('div.row > div.col > span > ' + icon)]
+        .filter(p => visible(p) && !p.closest(excluded));
+    const mail = document.querySelectorAll('div.row > div.col > div.verified > span > ' + icon);
+    const previous = e => {
+        let p = e.previousSibling;
+        while (p && (p.nodeType === Node.COMMENT_NODE ||
+               (p.nodeType === Node.TEXT_NODE && !p.nodeValue.trim()))) p = p.previousSibling;
+        return p;
+    };
+    const collect = value => {
+        if (value.nodeType === Node.TEXT_NODE) {
+            if (visible(value.parentElement)) fields.push(value.nodeValue.trim());
+            return;
+        }
+        const nodes = [value, ...value.querySelectorAll('*')];
+        if (nodes.every(n => n.matches('div,span,strong,b,em,i,small,bdi,wbr') &&
+                !n.matches(excluded) && visible(n))) {
+            fields.push(value.innerText.trim());
+        } else result.unsupported = true;
+    };
+    for (const marker of mail) {
+        if (!visible(marker)) continue;
+        const badge = marker.parentElement;
+        const verified = badge.parentElement;
+        const row = verified.parentElement.parentElement;
+        // Do not join a badge with unrelated content elsewhere in the layout.
+        const paired = phone.some(p => {
+            const peer = p.closest('div.row');
+            return (peer === row || peer === row.previousElementSibling) &&
+                   (p.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING);
+        });
+        if (!paired || marker.closest(excluded)) {
+            result.unsupported = true;
+            continue;
+        }
+        const values = [previous(badge), previous(verified)].filter(Boolean);
+        if (!values.length) fields.push('');
+        values.forEach(collect);
+    }
+    return result;
+}"""
+
+
+def _email_evidence(values, unsupported=False):
+    """Return only complete addresses. Never reconstruct obfuscated text."""
+    emails = set()
+    masked = empty = False
+    for value in values:
+        if not isinstance(value, str):
+            unsupported = True
+            continue
+        value = value.strip()
+        if not value:
+            empty = True
+        elif re.search(r"[*•●…#]|\.{2,}", value):
+            masked = True
+        elif (not value.isascii() or not re.fullmatch(
+                r"[a-zA-Z0-9_+%'-]+(?:\.[a-zA-Z0-9_+%'-]+)*@"
+                r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}", value)):
+            unsupported = True
+        else:
+            emails.add(value.casefold())
+    if len(emails) > 1:
+        return "", "conflicting"
+    if emails:
+        return emails.pop(), "extracted"
+    return "", "masked" if masked else "unsupported" if unsupported else "empty" if empty else "absent"
+
+
+def _profile_identity(info, dashboard):
+    accounts = set()
+    values = list(info.get("fields", []))
+    for source in [*info.get("profiles", [info]), dashboard]:
+        account = _account_id(source)
+        if not account:
+            continue
+        accounts.add(account)
+        values.extend(source[k] for k in ("email", "emailId") if source.get(k) is not None)
+    email, status = _email_evidence(values, info.get("unsupported", False))
+    return accounts, email, status
 
 
 async def _api_problem(page):
@@ -100,9 +210,15 @@ async def _api_problem(page):
             return "invalid_response"
         if "/users/self/dashboard" in response.url:
             info = data.get("dashBoard", data) if isinstance(data, dict) else None
-            if not isinstance(info, dict) or not _identity(info)[1]:
+            if not isinstance(info, dict) or not _account_id(info):
                 return "invalid_response"
-            page._naukri_dashboard = info
+            prior = vars(page).get("_naukri_dashboard") or {}
+            accounts, email, label = _profile_identity({"profiles": [prior]}, info)
+            if len(accounts) > 1 or label == "conflicting":
+                page._naukri_email_result = label
+                return "account_mismatch"
+            # A partial later response must not drop a previously seen address.
+            page._naukri_dashboard = dict(info, email=email) if email else info
         elif not (isinstance(data, list) or (isinstance(data, dict) and any(
             isinstance(data.get(k), list) for k in ("applyDetails", "jobs", "data", "applies", "jobList", "history")
         ))):
@@ -112,6 +228,7 @@ async def _api_problem(page):
 
 
 async def page_health(page, response=NO_NAVIGATION, *, history_evidence=False):
+    page._naukri_email_result = None
     if "_naukri_identity" in vars(page):
         page._naukri_identity = None
     document = vars(page).get("_naukri_document")
@@ -175,27 +292,19 @@ async def _page_health(page, response, *, history_evidence):
         if await page.query_selector("iframe[src*='captcha']:visible, input[autocomplete='one-time-code']:visible"):
             return problem("challenge")
         # Only account-specific evidence from this document or its own dashboard.
-        info = await page.evaluate("""() => {
-            const s = window.__INITIAL_STATE__ || window.__NUXT__ || {};
-            const u = s.user || s.userDetails || s.dashBoard || s.profile || {};
-            const field = document.querySelector('.user-email, [widget-id="header"] .email, .user-info .email, .email');
-            return {profileId:u.profileId, resId:u.resId, userId:u.userId, encId:u.encId,
-                    email:u.email || u.emailId, visibleEmail:field?.innerText?.trim()};
-        }""")
+        info = await page.evaluate(_PROFILE_FIELDS)
         info = info if isinstance(info, dict) else {}
-        email, account = _identity(info)
-        api_email, api_account = _identity(vars(page).get("_naukri_dashboard") or {})
-        emails = {v.strip().casefold() for v in (email, api_email, info.get("visibleEmail"))
-                  if isinstance(v, str) and "@" in v and "*" not in v}
-        if len(emails) > 1 or (account and api_account and account != api_account):
+        accounts, email, status = _profile_identity(info, vars(page).get("_naukri_dashboard") or {})
+        page._naukri_email_result = status
+        if status == "conflicting" or len(accounts) > 1:
             return problem("account_mismatch")
-        account = account or api_account
+        account = next(iter(accounts), "")
         if not account:
             return problem("auth_unverified")
         expected = vars(page).get("_naukri_expected")
         if expected and account != expected:
             return problem("account_mismatch")
-        page._naukri_identity = (next(iter(emails), ""), account)
+        page._naukri_identity = (email, account)
         if vars(page).get("_naukri_denied"):
             return problem("access_denied")
         return {"healthy": True, "reason": "ok", "message": "Authenticated."}

@@ -257,3 +257,125 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "save_failed")
         self.assertEqual(self.store.status()["stage"], "persistence")
         self.assertNotIn("private-value", str(result) + self.store.note.read_text())
+
+    async def test_email_failure_labels_are_sanitized(self):
+        for values, label in [
+            ({}, "absent"), ({"email": " "}, "empty"),
+            ({"email": "o***" + self.email[1:]}, "masked"),
+            ({"email": {"unknown": self.email}}, "unsupported"),
+            ({"email": "wrong" + self.email}, "mismatched"),
+            ({"email": self.email, "emailId": "wrong" + self.email}, "conflicting"),
+        ]:
+            with self.subTest(label=label), patch.object(login, "READY_SECONDS", .06):
+                self.page = self.ctx.tab()
+                self.page.otp = lambda: setattr(self.page, "url", self.home)
+                self.page.info = dict(values, profileId="fixture-id")
+                result = await self.check()
+                self.assertEqual(result, "account_mismatch" if label in ("conflicting", "mismatched") else "email_missing")
+                self.assertEqual(self.detail["email_result"], label)
+                self.store.record(self.store.snapshot()[0], result, **self.detail)
+                self.assertEqual(self.store.status()["email_result"], label)
+                self.assertNotIn(self.email, self.store.note.read_text())
+                self.ctx.pages.clear()
+        self.ctx.storage_state.assert_not_awaited()
+
+    async def test_secondary_email_and_account_boundaries(self):
+        self.page.info = {"profiles": [{"email": "wrong" + self.email},
+                                      {"profileId": "fixture-id", "email": "", "emailId": self.email}]}
+        self.assertEqual(await self.check(), "valid")
+        self.assertEqual(self.detail["email_result"], "extracted")
+
+    async def test_matching_email_without_identity_is_not_enough(self):
+        self.page.info = {"fields": [self.email]}
+        with patch.object(login, "READY_SECONDS", .04):
+            self.assertEqual(await self.check(), "identity_missing")
+        self.ctx.storage_state.assert_not_awaited()
+
+    async def test_mixed_accounts_rejected(self):
+        self.page.info = {"profiles": [self.identity, dict(self.identity, profileId="other")]}
+        self.assertEqual(await self.check(), "account_mismatch")
+        self.ctx.storage_state.assert_not_awaited()
+
+    async def test_verified_contact_grid_offline(self):
+        """Reconstruct the observed icon chains and visible text order, never a saved profile."""
+        from playwright.async_api import async_playwright
+        from src.automation.naukri_access import page_health, watch_account_responses
+        icon = '<svg width="12" height="12" class="icon" aria-label="Verified"></svg>'
+        phone = f'<div class="col"><div>Mobile</div><span>{icon}</span></div>'
+        def contact(value):
+            return f'<div class="col">{value}<div class="verified"><span>{icon}</span></div></div>'
+
+        def grid(*values):
+            return '<div class="row">' + phone + ''.join(map(contact, values)) + '</div>'
+
+        other = 'recruiter' + self.email
+        noise = f'<div class="email">{other}</div><aside class="user-email">{other}</aside>'
+        profile = self.manager.config["profile_url"]
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            ctx = await browser.new_context(service_workers="block", offline=True)
+            page = await ctx.new_page()
+            watch_account_responses(page)
+
+            async def route(r):
+                if r.request.url != profile:
+                    return await r.abort()
+                await r.fulfill(content_type="text/html", body=(
+                    '<body>Profile<script>window.__INITIAL_STATE__={user:{profileId:"fixture"}};</script>'
+                    + noise + '<main></main>'))
+            await ctx.route("**/*", route)
+            await page.goto(profile)
+            for markup, label in [
+                ("", "absent"), (grid(""), "empty"),
+                (grid("a***" + self.email[1:]), "masked"),
+                (grid("Contact " + self.email), "unsupported"),
+                (grid(self.email, other), "conflicting"),
+                (grid(f'<article>{other}</article>'), "unsupported"),
+                (grid(f'<span class="recruiter">{other}</span>'), "unsupported"),
+                (grid(f'<div style="opacity:0">{other}</div>'), "unsupported"),
+                (grid(f'<div><a>{other}</a></div>'), "unsupported"),
+                (grid(f'<div><b class="recruiter">{other}</b></div>'), "unsupported"),
+                (grid(self.email).replace('<div class="verified">', f'<div class="verified">{other}'), "conflicting"),
+                ('<div class="row">' + phone + '<section><div class="row">' +
+                 contact(other) + '</div></section></div>', "unsupported"),
+                (grid(self.email, self.email.upper()), "extracted"),
+                (grid('<span hidden>' + self.email + '</span>'), "unsupported"),
+                ('<article>' + grid(other) + '</article>', "unsupported"),
+                ('<div class="row">' + contact(other) + '</div>', "unsupported"),
+                (grid('<span><strong>' + self.email.upper() + '</strong></span>'), "extracted"),
+            ]:
+                with self.subTest(label=label):
+                    await page.locator("main").evaluate("(el,html)=>el.innerHTML=html", markup)
+                    result = await page_health(page)
+                    self.assertEqual(page._naukri_email_result, label)
+                    if label == "conflicting":
+                        self.assertEqual(result["reason"], "account_mismatch")
+                    else:
+                        self.assertEqual(page._naukri_identity[0], self.email if label == "extracted" else "")
+
+            # Delayed nested contact on the trusted document, followed by atomic publication.
+            await page.locator("main").evaluate(
+                "(el,html)=>{el.innerHTML=''; setTimeout(()=>el.innerHTML=html, 180)}",
+                grid('<span><b>' + self.email + '</b></span>'))
+            await ctx.add_cookies([dict(name="nauk_at", value="fixture", url=profile)])
+            attempt = login._Attempt(ctx, page, self.email, None, asyncio.Event())
+            reason, code, snapshot, identity = await login._read_profile(attempt, page, self.manager.config, True)
+            self.assertEqual((reason, code, attempt.email_result), ("valid", 200, "extracted"))
+            self.assertEqual(self.store.record(self.store.snapshot()[0], reason, state=snapshot,
+                                               identity=identity, http_status=code), "valid")
+            self.assertTrue(NaukriSession(self.path).status()["authenticated"])
+            await browser.close()
+
+    async def test_conflicting_dashboard_responses(self):
+        from src.automation.naukri_access import _api_problem
+
+        def reply(data):
+            return SimpleNamespace(status=200, headers={"content-type": "application/json"},
+                                   url="/users/self/dashboard", json=AsyncMock(return_value=data))
+
+        for conflict in (dict(self.identity, email="other" + self.email),
+                         dict(self.identity, profileId="foreign")):
+            page = SimpleNamespace(_naukri_checks=[reply(self.identity), reply({"profileId": "fixture-id"}),
+                                                    reply(conflict)])
+            self.assertEqual(await _api_problem(page), "account_mismatch")
+            self.assertEqual(await _api_problem(page), "account_mismatch")
