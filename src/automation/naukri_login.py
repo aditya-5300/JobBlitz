@@ -76,7 +76,7 @@ class _Attempt:
             if page.is_closed():
                 self.stage = "replacement"
                 lost = lost or monotonic()
-                if not pages and monotonic() - lost >= REPLACEMENT_GRACE:
+                if monotonic() - lost >= REPLACEMENT_GRACE:
                     return None
             await asyncio.sleep(POLL)
 

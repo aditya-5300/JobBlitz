@@ -130,6 +130,18 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(login, "REPLACEMENT_GRACE", .02):
             self.assertEqual(await self.check(), "tab_closed")
 
+    async def test_unrelated_tab_cannot_extend_replacement_grace(self):
+        def close_login():
+            self.ctx.tab("about:blank")
+            self.ctx.pages.remove(self.page)
+
+        self.page.otp = close_login
+        with patch.object(login, "REPLACEMENT_GRACE", .03):
+            self.assertEqual(await self.check(.5), "tab_closed")
+        self.assertEqual(self.detail["stage"], "replacement")
+        self.assertFalse(self.ctx.pages[0].visits)
+        self.ctx.storage_state.assert_not_awaited()
+
     async def test_cancel(self):
         signal = threading.Event()
         self.page.otp = signal.set
