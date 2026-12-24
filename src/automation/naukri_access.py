@@ -82,6 +82,42 @@ def _account_id(info):
     return hashlib.sha256(str(key).strip().encode()).hexdigest()
 
 
+CONTACT_REJECTIONS = frozenset({
+    "contact_pair_not_found", "unexpected_parent_structure", "value_container_rejected",
+    "visibility_check_failed", "unsupported_element_type", "unsupported_email_format",
+})
+
+
+def contact_rejections(values):
+    """Only pass fixed reason codes across the diagnostic boundary."""
+    if not isinstance(values, (tuple, list, set, frozenset)):
+        return []
+    return sorted({v for v in values if isinstance(v, str) and v in CONTACT_REJECTIONS})
+
+
+VISIBILITY_DETAILS = frozenset(
+    f"{role}:{check}"
+    for role in ("marker", "peer", "text_parent", "value_node")
+    for check in (
+        "no_rects",
+        "hidden_attr",
+        "aria_hidden",
+        "inert",
+        "style_visibility",
+        "style_opacity",
+        "style_display",
+        "style_content_visibility",
+    )
+) | frozenset({"value_node:skipped_hidden_child"})
+
+
+def visibility_details(values):
+    """Only pass fixed visibility role:subcheck codes across the diagnostic boundary."""
+    if not isinstance(values, (tuple, list, set, frozenset)):
+        return []
+    return sorted({v for v in values if isinstance(v, str) and v in VISIBILITY_DETAILS})
+
+
 # Only inspect the authenticated profile contact controls. The two verification
 # icons have different wrappers. Never use a generic .email or search body text.
 _PROFILE_FIELDS = r"""() => {
@@ -95,24 +131,45 @@ _PROFILE_FIELDS = r"""() => {
         }
     }
     const fields = [];
-    const result = {profiles, fields, unsupported:false};
+    const result = {profiles, fields, rejections:[], visibility_details:[]};
+    const reject = reason => {
+        if (!result.rejections.includes(reason)) result.rejections.push(reason);
+    };
+    const recordVis = (role, check) => {
+        if (!role) return;
+        const code = role + ':' + check;
+        if (!result.visibility_details.includes(code)) result.visibility_details.push(code);
+    };
     if (!/^\/mnjuser\/profile\/?$/.test(location.pathname)) return result;
 
     const excluded = 'article,aside,footer,button,a,input,textarea,select,form,[contenteditable],' +
         '[role="dialog"],[role="link"],[role="button"],[onclick],[class*="recruit" i],' +
         '[id*="recruit" i],[class*="contact-card" i],[class*="contactCard" i],[class*="employer" i]';
-    const visible = e => {
-        if (!e.getClientRects().length || e.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
+    const visible = (e, role=null) => {
+        let ok = true;
+        if (!e.getClientRects().length) { recordVis(role, 'no_rects'); ok = false; }
+        if (e.closest('[hidden]')) { recordVis(role, 'hidden_attr'); ok = false; }
+        if (e.closest('[aria-hidden="true"]')) { recordVis(role, 'aria_hidden'); ok = false; }
+        if (e.closest('[inert]')) { recordVis(role, 'inert'); ok = false; }
         for (let node = e; node; node = node.parentElement) {
             const style = getComputedStyle(node);
-            if (style.visibility !== 'visible' || Number(style.opacity) === 0 ||
-                style.display === 'none' || style.contentVisibility === 'hidden') return false;
+            if (style.visibility !== 'visible') { recordVis(role, 'style_visibility'); ok = false; }
+            if (Number(style.opacity) === 0) { recordVis(role, 'style_opacity'); ok = false; }
+            if (style.display === 'none') { recordVis(role, 'style_display'); ok = false; }
+            if (style.contentVisibility === 'hidden') { recordVis(role, 'style_content_visibility'); ok = false; }
         }
-        return true;
+        return ok;
     };
     const icon = '.icon[aria-label="Verified"]';
-    const phone = [...document.querySelectorAll('div.row > div.col > span > ' + icon)]
-        .filter(p => visible(p) && !p.closest(excluded));
+    const phone = [...document.querySelectorAll('div.row > div.col > span > ' + icon)];
+    const preceding = marker => {
+        const row = marker.closest('div.row');
+        return phone.filter(p => {
+            const peer = p.closest('div.row');
+            return row && (peer === row || peer === row.previousElementSibling) &&
+                   (p.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING);
+        });
+    };
     const mail = document.querySelectorAll('div.row > div.col > div.verified > span > ' + icon);
     const previous = e => {
         let p = e.previousSibling;
@@ -120,47 +177,84 @@ _PROFILE_FIELDS = r"""() => {
                (p.nodeType === Node.TEXT_NODE && !p.nodeValue.trim()))) p = p.previousSibling;
         return p;
     };
-    const collect = value => {
+    const collect = (value, allowPush=true) => {
         if (value.nodeType === Node.TEXT_NODE) {
-            if (visible(value.parentElement)) fields.push(value.nodeValue.trim());
+            if (visible(value.parentElement, 'text_parent')) {
+                if (allowPush) fields.push(value.nodeValue.trim());
+            } else reject('visibility_check_failed');
             return;
         }
-        const nodes = [value, ...value.querySelectorAll('*')];
-        if (nodes.every(n => n.matches('div,span,strong,b,em,i,small,bdi,wbr') &&
-                !n.matches(excluded) && visible(n))) {
-            fields.push(value.innerText.trim());
-        } else result.unsupported = true;
+        if (value.nodeType !== Node.ELEMENT_NODE) return reject('unsupported_element_type');
+        let structOk = true;
+        for (const node of [value, ...value.querySelectorAll('*')]) {
+            if (node.matches(excluded)) { reject('value_container_rejected'); structOk = false; }
+            else if (!node.matches('div,span,strong,b,em,i,small,bdi,wbr')) { reject('unsupported_element_type'); structOk = false; }
+        }
+        if (!visible(value, 'value_node')) {
+            reject('visibility_check_failed');
+            return;
+        }
+        const parts = [];
+        let sawHiddenChild = false;
+        const walk = node => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                if (!node.nodeValue.trim()) return;
+                if (visible(node.parentElement, 'value_node')) parts.push(node.nodeValue);
+                else sawHiddenChild = true;
+                return;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            if (!visible(node, 'value_node')) {
+                sawHiddenChild = true;
+                return;
+            }
+            for (const child of node.childNodes) walk(child);
+        };
+        walk(value);
+        if (sawHiddenChild) recordVis('value_node', 'skipped_hidden_child');
+        const text = parts.join('').trim();
+        if (!text) {
+            reject('visibility_check_failed');
+            return;
+        }
+        if (structOk && allowPush) fields.push(text);
     };
+    if (!mail.length) {
+        for (const candidate of document.querySelectorAll('div.row > div.col div.verified ' + icon)) {
+            if (visible(candidate) && !candidate.closest(excluded) &&
+                    preceding(candidate).some(p => visible(p) && !p.closest(excluded))) {
+                reject('unexpected_parent_structure');
+            }
+        }
+    }
     for (const marker of mail) {
-        if (!visible(marker)) continue;
+        const markerVis = visible(marker, 'marker');
+        if (!markerVis) reject('visibility_check_failed');
         const badge = marker.parentElement;
         const verified = badge.parentElement;
-        const row = verified.parentElement.parentElement;
-        // Do not join a badge with unrelated content elsewhere in the layout.
-        const paired = phone.some(p => {
-            const peer = p.closest('div.row');
-            return (peer === row || peer === row.previousElementSibling) &&
-                   (p.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING);
-        });
-        if (!paired || marker.closest(excluded)) {
-            result.unsupported = true;
-            continue;
+        const peers = preceding(marker);
+        const peerVisOk = peers.some(p => visible(p, 'peer') && !p.closest(excluded));
+        if (peers.some(p => !visible(p, 'peer'))) reject('visibility_check_failed');
+        const pairAllowed = markerVis && peerVisOk && !marker.closest(excluded);
+        if (!pairAllowed) {
+            if (!peers.length) reject('contact_pair_not_found');
+            if (marker.closest(excluded) || peers.some(p => p.closest(excluded))) reject('value_container_rejected');
         }
         const values = [previous(badge), previous(verified)].filter(Boolean);
-        if (!values.length) fields.push('');
-        values.forEach(collect);
+        if (!values.length && pairAllowed) fields.push('');
+        values.forEach(v => collect(v, pairAllowed));
     }
     return result;
 }"""
 
 
-def _email_evidence(values, unsupported=False):
+def _email_evidence(values, rejections):
     """Return only complete addresses. Never reconstruct obfuscated text."""
     emails = set()
     masked = empty = False
     for value in values:
         if not isinstance(value, str):
-            unsupported = True
+            rejections.add("unsupported_email_format")
             continue
         value = value.strip()
         if not value:
@@ -170,17 +264,20 @@ def _email_evidence(values, unsupported=False):
         elif (not value.isascii() or not re.fullmatch(
                 r"[a-zA-Z0-9_+%'-]+(?:\.[a-zA-Z0-9_+%'-]+)*@"
                 r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}", value)):
-            unsupported = True
+            rejections.add("unsupported_email_format")
         else:
             emails.add(value.casefold())
     if len(emails) > 1:
         return "", "conflicting"
     if emails:
         return emails.pop(), "extracted"
-    return "", "masked" if masked else "unsupported" if unsupported else "empty" if empty else "absent"
+    return "", "masked" if masked else "unsupported" if rejections else "empty" if empty else "absent"
 
 
-def _profile_identity(info, dashboard):
+def _profile_identity(info, dashboard, rejections=None):
+    if rejections is None:
+        rejections = set()
+    rejections.update(contact_rejections(info.get("rejections")))
     accounts = set()
     values = list(info.get("fields", []))
     for source in [*info.get("profiles", [info]), dashboard]:
@@ -189,7 +286,7 @@ def _profile_identity(info, dashboard):
             continue
         accounts.add(account)
         values.extend(source[k] for k in ("email", "emailId") if source.get(k) is not None)
-    email, status = _email_evidence(values, info.get("unsupported", False))
+    email, status = _email_evidence(values, rejections)
     return accounts, email, status
 
 
@@ -229,6 +326,8 @@ async def _api_problem(page):
 
 async def page_health(page, response=NO_NAVIGATION, *, history_evidence=False):
     page._naukri_email_result = None
+    page._naukri_contact_rejections = ()
+    page._naukri_visibility_details = ()
     if "_naukri_identity" in vars(page):
         page._naukri_identity = None
     document = vars(page).get("_naukri_document")
@@ -294,7 +393,10 @@ async def _page_health(page, response, *, history_evidence):
         # Only account-specific evidence from this document or its own dashboard.
         info = await page.evaluate(_PROFILE_FIELDS)
         info = info if isinstance(info, dict) else {}
-        accounts, email, status = _profile_identity(info, vars(page).get("_naukri_dashboard") or {})
+        rejections = set()
+        accounts, email, status = _profile_identity(info, vars(page).get("_naukri_dashboard") or {}, rejections)
+        page._naukri_contact_rejections = tuple(sorted(rejections))
+        page._naukri_visibility_details = tuple(visibility_details(info.get("visibility_details")))
         page._naukri_email_result = status
         if status == "conflicting" or len(accounts) > 1:
             return problem("account_mismatch")

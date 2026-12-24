@@ -44,6 +44,8 @@ class _Attempt:
         self.original = page
         self.expected = expected
         self.email_result = None
+        self.contact_rejections = ()
+        self.visibility_details = ()
         self.account = account
         self.ready_until = None
         self.stage = "login"
@@ -109,6 +111,8 @@ async def _read_profile(attempt, page, config, interactive):
                     page._naukri_expected = attempt.account
                 health = await page_health(page)
                 attempt.email_result = vars(page).get("_naukri_email_result")
+                attempt.contact_rejections = page._naukri_contact_rejections
+                attempt.visibility_details = vars(page).get("_naukri_visibility_details", ())
                 if attempt.email_result == "conflicting":
                     attempt.stage = "email"
                 if page.is_closed() and health["reason"] == "network_error":
@@ -142,6 +146,8 @@ async def _read_profile(attempt, page, config, interactive):
     if vars(page).get("_naukri_document") is not response or not _profile(page):
         return _fail("invalid_response", code)
     final = await page_health(page)
+    attempt.contact_rejections = page._naukri_contact_rejections
+    attempt.visibility_details = vars(page).get("_naukri_visibility_details", ())
     attempt.email_result = vars(page).get("_naukri_email_result")
     if not _profile(page) or vars(page).get("_naukri_document") is not response:
         return _fail("invalid_response", code)
@@ -220,7 +226,9 @@ async def _check(page, context, config, interactive, timeout, *, expected, accou
         stop.cancel()
         await asyncio.gather(task, stop, return_exceptions=True)
         if diagnostic is not None:
-            diagnostic.update(stage=attempt.stage, tab_replaced=attempt.replaced, email_result=attempt.email_result)
+            diagnostic.update(stage=attempt.stage, tab_replaced=attempt.replaced,
+                              email_result=attempt.email_result, contact_rejections=attempt.contact_rejections,
+                              visibility_details=attempt.visibility_details)
 
 
 async def authenticate(manager, *, interactive, timeout=300, cancel=None):
@@ -267,6 +275,7 @@ async def _authenticate(manager, session, interactive, timeout, cancel):
         reason = "cancelled"
     if reason == "valid":
         diagnostic["stage"] = "persistence"
+    visibility_details = diagnostic.pop("visibility_details", ())
     try:
         reason = session.record(revision, reason, state=state, identity=identity, http_status=code, **diagnostic)
     except Exception:
@@ -277,7 +286,8 @@ async def _authenticate(manager, session, interactive, timeout, cancel):
         diagnostic["stage"] = "saved"
     elif reason in ("session_partial", "session_expired", "session_missing", "cookie_invalid") and diagnostic["stage"] == "persistence":
         diagnostic["stage"] = "cookies"
-    logger.info("[NAUKRI-AUTH] mode={} stage={} result={} http={} switched_tab={} email_result={}",
+    logger.info("[NAUKRI-AUTH] mode={} stage={} result={} http={} switched_tab={} email_result={} rejections={} visibility={}",
                 "reconnect" if interactive else "verify", diagnostic["stage"], reason, code,
-                diagnostic["tab_replaced"], diagnostic.get("email_result"))
+                diagnostic["tab_replaced"], diagnostic.get("email_result"), diagnostic.get("contact_rejections", ()),
+                visibility_details)
     return _result(reason, interactive, code, diagnostic)

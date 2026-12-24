@@ -353,6 +353,67 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(page._naukri_identity[0], self.email if label == "extracted" else "")
 
+            for markup, rejection in [
+                ('<div class="row">' + contact(other) + '</div>', "contact_pair_not_found"),
+                (grid(other).replace('<div class="verified"><span>', '<div class="verified"><b>')
+                 .replace('</svg></span></div></div>', '</svg></b></div></div>'), "unexpected_parent_structure"),
+                (grid(other).replace('class="col"', 'class="col" hidden', 1), "visibility_check_failed"),
+                (grid(other).replace('class="col"', 'class="col recruiter"', 1), "value_container_rejected"),
+                (grid(f'<button>{other}</button>'), "value_container_rejected"),
+                (grid(f'<span hidden>{other}</span>'), "visibility_check_failed"),
+                (grid(f'<p>{other}</p>'), "unsupported_element_type"),
+                (grid('Contact ' + other), "unsupported_email_format"),
+            ]:
+                with self.subTest(rejection=rejection):
+                    await page.locator("main").evaluate("(el,html)=>el.innerHTML=html", markup)
+                    await page_health(page)
+                    self.assertEqual(page._naukri_contact_rejections, (rejection,))
+                    self.assertEqual(page._naukri_email_result, "unsupported")
+                    self.assertFalse(page._naukri_identity[0])
+
+            # Visibility sub-checks report exact role and failed conditions without PII.
+            await page.locator("main").evaluate(
+                "(el,html)=>el.innerHTML=html",
+                grid(f'<span aria-hidden="true" style="opacity:0">{other}</span>'),
+            )
+            await page_health(page)
+            self.assertEqual(page._naukri_contact_rejections, ("visibility_check_failed",))
+            self.assertEqual(
+                page._naukri_visibility_details,
+                ("value_node:aria_hidden", "value_node:style_opacity"),
+            )
+
+            # Visible email container with a hidden child succeeds without reading hidden text.
+            await page.locator("main").evaluate(
+                "(el,html)=>el.innerHTML=html",
+                grid(f'<span>{self.email}<span aria-hidden="true" style="display:none">{other}</span></span>'),
+            )
+            self.assertTrue((await page_health(page))["healthy"])
+            self.assertEqual(page._naukri_identity[0], self.email)
+            self.assertIn("value_node:skipped_hidden_child", page._naukri_visibility_details)
+
+            # Hidden parent / hidden email with no visible one / two visible emails / non-email sibling must fail.
+            for markup, expected_label in [
+                (grid(f'<div style="display:none"><span>{other}</span></div>'), "unsupported"),
+                (grid(f'<span hidden>{other}</span><span aria-hidden="true" style="display:none">{other}</span>'), "unsupported"),
+                (
+                    f'<div class="row"><div class="col"><span>9999999999<span class="icon" aria-label="Verified"></span></span></div></div>'
+                    f'<div class="row"><div class="col">'
+                    f'<div class="verified"><span>{self.email}</span><span><svg class="icon" aria-label="Verified"></svg></span></div>'
+                    f'<div class="verified"><span>{other}</span><span><svg class="icon" aria-label="Verified"></svg></span></div>'
+                    f'</div></div>',
+                    "conflicting",
+                ),
+                (grid("<span>Primary Email</span>"), "unsupported"),
+            ]:
+                await page.locator("main").evaluate("(el,html)=>el.innerHTML=html", markup)
+                res = await page_health(page)
+                self.assertEqual(page._naukri_email_result, expected_label)
+                if expected_label == "conflicting":
+                    self.assertFalse(res["healthy"])
+                else:
+                    self.assertFalse(page._naukri_identity[0])
+
             # Delayed nested contact on the trusted document, followed by atomic publication.
             await page.locator("main").evaluate(
                 "(el,html)=>{el.innerHTML=''; setTimeout(()=>el.innerHTML=html, 180)}",
@@ -379,3 +440,14 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
                                                     reply(conflict)])
             self.assertEqual(await _api_problem(page), "account_mismatch")
             self.assertEqual(await _api_problem(page), "account_mismatch")
+
+    async def test_only_fixed_contact_diagnostics_are_persisted(self):
+        import json
+        self.store.record(self.store.snapshot()[0], "email_missing", email_result="unsupported",
+                          contact_rejections=[self.email, "visibility_check_failed", None, {}])
+        self.assertEqual(self.store.status()["contact_rejections"], ["visibility_check_failed"])
+        self.assertNotIn(self.email, self.store.note.read_text())
+        note = json.loads(self.store.note.read_text())
+        for malformed in (None, 42, [[], {}], self.email):
+            self.store.note.write_text(json.dumps(dict(note, contact_rejections=malformed)))
+            self.assertEqual(self.store.status()["contact_rejections"], [])

@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from src.automation.naukri_access import contact_rejections as safe_rejections
 from src.core.json_store import get_path_lock, write_json_atomic
 from src.core.profile_repository import ProfileRepository
 from src.core.user_context import user_id
@@ -169,6 +170,7 @@ class NaukriSession:
         return {"platform": "naukri", "authenticated": reason == "valid", "status": reason,
                 "stage": note.get("stage") if note else ("saved" if reason == "valid" else "cookies"),
                 "email_result": email_result,
+                "contact_rejections": safe_rejections(note.get("contact_rejections")),
                 "tab_replaced": bool((note or meta).get("tab_replaced")),
                 "cookie_status": cookies, "message": message,
                 "last_verified_at": meta.get("time"), "last_checked_at": note.get("time") or meta.get("time"),
@@ -190,7 +192,7 @@ class NaukriSession:
                     origins.append(origin)
         return {"cookies": cookies, "origins": origins}
 
-    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None, stage=None, tab_replaced=False, email_result=None):
+    def record(self, revision, reason, *, state=None, identity=None, http_status=None, pending=None, stage=None, tab_replaced=False, email_result=None, contact_rejections=(), visibility_details=()):
         """Compare and swap. A failed check only updates diagnostics."""
         with _writer(self.path):
             current, active, previous = self.snapshot()
@@ -227,6 +229,8 @@ class NaukriSession:
                 note.update(stage=stage, tab_replaced=tab_replaced)
             if email_result in EMAIL_DETAILS:
                 note["email_result"] = email_result
+            if contact_rejections:
+                note["contact_rejections"] = safe_rejections(contact_rejections)
             if pending is not None:
                 note["pending"] = self.storage(pending)
             write_json_atomic(self.note, note)
