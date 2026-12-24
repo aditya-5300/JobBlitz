@@ -414,6 +414,9 @@ class NaukriJobScraper:
                             navigation = await page.goto(paged_url, wait_until="domcontentloaded", timeout=25000)
                             if getattr(navigation, "status", None) == 403 or vars(page).get("_naukri_denied"):
                                 from src.automation.naukri_access import problem
+                                reject_fn = vars(page).get("_naukri_reject")
+                                if reject_fn:
+                                    reject_fn("access_denied", 403)
                                 self.last_session_health = problem("access_denied")
                                 blocked_reason = "access_denied"
                                 break
@@ -438,6 +441,12 @@ class NaukriJobScraper:
                                 continue
                             if block:
                                 blocked_reason = block
+                                if block == "access_denied":
+                                    from src.automation.naukri_access import problem
+                                    reject_fn = vars(page).get("_naukri_reject")
+                                    if reject_fn:
+                                        reject_fn("access_denied", 403)
+                                    self.last_session_health = problem("access_denied")
                                 logger.warning(f"[NAUKRI-BLOCK] Stopping discovery safely due to {block} on {paged_url}")
                                 page_failed = True
                                 break
@@ -921,6 +930,18 @@ class NaukriJobScraper:
             f"Already applied: {already_applied_count}. Excluded: {excluded_skipped_count}. "
             f"Eligible: {len(unapplied_jobs)}. Enqueued: {enqueued_count}. Backlog Candidates: {len(backlog_candidates)}."
         )
+
+        if self.last_session_health and not self.last_session_health.get("healthy"):
+            return {
+                "status": "stopped" if self.last_session_health.get("reason") == "access_denied" else str(self.last_session_health.get("reason") or "auth_required"),
+                "stop_reason": "auth_required",
+                "auth_reason": self.last_session_health.get("reason"),
+                "message": self.last_session_health.get("message"),
+                "jobs_scraped": len(scraped_jobs),
+                "jobs_targeted": 0,
+                "applications_executed": [],
+                "dry_run": dry_run,
+            }
 
         budget = None if dry_run else LiveAttemptBudget(max_jobs_to_apply, supervised=supervised)
         apply_queue = backlog_candidates if budget else backlog_candidates[:max_jobs_to_apply]

@@ -62,6 +62,12 @@ class AlgorithmicFreshnessCron:
         logger.info("Starting Naukri Algorithmic Freshness Cycle")
         logger.info("==================================================")
 
+        from src.automation.naukri_scraper import NaukriJobScraper
+        pre_health = NaukriJobScraper.check_session_health()
+        if not pre_health.get("healthy"):
+            logger.warning(f"Naukri freshness skipped: {pre_health.get('message')}")
+            return False
+
         factory = BrowserFactory(platform_name="naukri", headless=self.headless)
         context, page = await factory.init_session(timezone_id=settings.DEFAULT_TIMEZONE)
 
@@ -70,6 +76,12 @@ class AlgorithmicFreshnessCron:
             logger.info(f"Navigating to Naukri Profile: {profile_url}")
             from src.automation.naukri_access import page_health, require_account
             response = await page.goto(profile_url, wait_until="domcontentloaded", timeout=60000)
+            if getattr(response, "status", None) == 403 or vars(page).get("_naukri_denied"):
+                reject_fn = vars(page).get("_naukri_reject")
+                if reject_fn:
+                    reject_fn("access_denied", 403)
+                logger.warning("Naukri profile check stopped (access_denied 403)")
+                return False
             if response is None or response.status != 200:
                 return False
             await asyncio.sleep(3)

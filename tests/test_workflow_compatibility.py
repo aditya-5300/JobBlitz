@@ -123,7 +123,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
    response=self.client.post('/api/jobs/retry-failed',json={'dry_run':True})
    self.assertEqual(response.status_code,200,response.text);self.assertEqual(apply.await_count,1);self.assertTrue(apply.await_args.kwargs['dry_run'])
   with self.context():
-   ledger=NaukriJobScraper().load_applied_ledger();self.assertEqual(ledger['retry-me']['status'],'applied');self.assertEqual(ledger['retry-me']['retry_count'],2)
+   ledger=NaukriJobScraper().load_applied_ledger();self.assertEqual(ledger['retry-me']['status'],'dry_run_verified');self.assertEqual(ledger['retry-me']['retry_count'],2)
  def test_13_sso_import_all_portals(self):
   for portal in ['naukri','bayt','indeed','cutshort','wellfound','hirist']:
    response=self.client.post('/api/sso/import',json={'platform':portal,'raw_data':json.dumps({'cookies':[],'origins':[{'origin':'https://login.example.test','localStorage':[]}]})})

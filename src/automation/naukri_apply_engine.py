@@ -86,6 +86,7 @@ class NaukriAutoApplyEngine:
                 "error_type": "shutdown",
                 "attempt_state": ATTEMPT_PRE_SUBMISSION,
                 "clicked_apply": False,
+                "naukri_reached": False,
                 "message": "Server shutting down before Naukri apply attempt.",
             }
 
@@ -103,6 +104,7 @@ class NaukriAutoApplyEngine:
                 "error_type": "invalid_naukri_url",
                 "attempt_state": ATTEMPT_PRE_SUBMISSION,
                 "clicked_apply": False,
+                "naukri_reached": False,
                 "message": f"Misrouted external URL ({entry_host or 'unknown'}) rejected from Naukri engine; preserve for manual review.",
             }
 
@@ -119,6 +121,7 @@ class NaukriAutoApplyEngine:
                 "error_type": pre_health.get("reason", "session_expired"),
                 "attempt_state": ATTEMPT_PRE_SUBMISSION,
                 "clicked_apply": False,
+                "naukri_reached": False,
                 "message": pre_health.get("message"),
             }
 
@@ -133,6 +136,7 @@ class NaukriAutoApplyEngine:
             "path": "unknown",
             "status": "failed",
             "clicked_apply": False,
+            "naukri_reached": False,
             "attempt_state": ATTEMPT_PRE_SUBMISSION,
         }
 
@@ -140,6 +144,7 @@ class NaukriAutoApplyEngine:
             if self.supervised or vars(page).get("_naukri_expected"):
                 watch_account_responses(page)
             logger.info("Navigating to Naukri job listing...")
+            result["naukri_reached"] = True
             navigation = await page.goto(job_url, wait_until="domcontentloaded", timeout=45000)
             if getattr(navigation, "status", None) != 403:
                 await asyncio.sleep(3)
@@ -401,6 +406,22 @@ class NaukriAutoApplyEngine:
             # Snapshot pre-click state so pre-existing 'Applied' text can never be treated as a new submission.
             pre_click_applied = await self._check_easy_apply_success(page, allow_applied_button=True, job_info=job_info)
 
+            if is_dry_run:
+                logger.info("DRY-RUN MODE: Apply button located and eligible; skipping real click.")
+                return {
+                    "job_url": job_url,
+                    "location": location,
+                    "dry_run": True,
+                    "timestamp": timestamp,
+                    "path": "path_1_easy_apply",
+                    "status": "dry_run_verified",
+                    "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                    "clicked_apply": False,
+                    "naukri_reached": True,
+                    "message": "Dry-run verified: Apply button located and eligible (not clicked).",
+                    "proof_screenshot": None,
+                }
+
             if self.supervised or vars(page).get("_naukri_expected"):
                 blocked = await self._supervised_guard(page, clicked=False)
                 if blocked:
@@ -624,6 +645,10 @@ class NaukriAutoApplyEngine:
 
     async def sync_resume_to_naukri(self) -> Dict[str, Any]:
         """Upload active candidate resume directly to authenticated Naukri profile."""
+        from src.automation.naukri_scraper import NaukriJobScraper
+        pre_health = NaukriJobScraper.check_session_health()
+        if not pre_health.get("healthy"):
+            raise RuntimeError(pre_health.get("message") or "Naukri session is not verified.")
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         pdf_path = ProfileRepository.get_persistent_resume_path() or self.profile_repo.get_resume_path()
         logger.info(f"Initiating resume upload to Naukri profile: {pdf_path.name}")
@@ -1636,6 +1661,19 @@ class NaukriAutoApplyEngine:
         saw_drawer_initially = (await self._resolve_active_drawer(page)) is not None
         if job_info is not None and not job_info.get("account_digest"):
             job_info["account_digest"] = await self._capture_authenticated_account_digest(page)
+
+        if dry_run:
+            logger.info("DRY-RUN MODE: Questionnaire detected; skipping interactions and submission.")
+            return {
+                "path": "path_2_in_app_questionnaire",
+                "status": "dry_run_verified",
+                "attempt_state": ATTEMPT_PRE_SUBMISSION,
+                "clicked_apply": False,
+                "message": "Dry-run verified: In-app questionnaire detected (answers not submitted).",
+                "questions_answered": [],
+                "proof_screenshot": None,
+                "dry_run": True,
+            }
 
         max_steps = 15
         for step in range(max_steps):
@@ -2665,7 +2703,8 @@ class NaukriAutoApplyEngine:
             explicit_attempt_state = ATTEMPT_PRE_SUBMISSION
             sub_clicked = False
         elif is_workday and dry_run and status == "applied":
-            explicit_attempt_state = ATTEMPT_CONFIRMED
+            status = "dry_run_verified"
+            explicit_attempt_state = ATTEMPT_PRE_SUBMISSION
             sub_clicked = False
         else:
             explicit_attempt_state = classify_attempt_state(sub_state)

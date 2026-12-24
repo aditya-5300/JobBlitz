@@ -245,6 +245,7 @@ class Phase2SqliteQueueTests(unittest.TestCase):
 
 from tests.test_phase2_1_regressions import Phase21RegressionTests  # noqa: E402,F401
 from tests.test_phase2_4_regressions import Phase24DiscoveryAndBacklogTests  # noqa: E402,F401
+from tests.test_naukri_safety_guards import NaukriSafetyGuardsTests  # noqa: E402,F401
 from tests.test_naukri_session import NaukriSessionTests  # noqa: E402,F401
 from tests.test_naukri_supervised import SupervisedNaukriTests  # noqa: E402,F401
 

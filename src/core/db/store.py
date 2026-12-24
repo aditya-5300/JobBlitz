@@ -263,10 +263,10 @@ def upsert_application(
         if _is_confirmed_live_record(rec):
             if entry_dry or entry_status not in ("applied", "submitted"):
                 return False
-        elif rec.status in ("applied", "submitted") and rec.dry_run:
+        elif rec.status in ("applied", "submitted", "dry_run_verified") and rec.dry_run:
             # A prior dry-run success must not block/hide subsequent Live Mode outcomes (including failures),
-            # while a dry-run 'failed' write still cannot downgrade a prior dry-run 'applied' record.
-            if entry_dry and entry_status not in ("applied", "submitted"):
+            # while a dry-run 'failed' write still cannot downgrade a prior dry-run success record.
+            if entry_dry and entry_status not in ("applied", "submitted", "dry_run_verified"):
                 return False
 
         rec.portal = str(entry.get("source") or entry.get("portal") or rec.portal or portal)
@@ -1249,11 +1249,17 @@ def classify_job_block_status(
                     "uncertain",
                     "The previous application attempt could not be verified. Please review the application status before retrying.",
                 )
-            if app_row.status in ("applied", "submitted") and ((not app_row.dry_run) or dry_run):
-                return (
-                    "already_applied",
-                    "This job application has already been successfully submitted and verified. No further action is required.",
-                )
+            if app_row.status in ("applied", "submitted", "dry_run_verified") and ((not app_row.dry_run) or dry_run):
+                if (not app_row.dry_run) and app_row.status in ("applied", "submitted"):
+                    return (
+                        "already_applied",
+                        "This job application has already been successfully submitted and verified. No further action is required.",
+                    )
+                if dry_run:
+                    return (
+                        "already_applied",
+                        "This job was already verified in dry-run mode.",
+                    )
             app_status = str(app_row.status or "").strip().lower()
             if app_status == "needs_user_answer":
                 has_pq = (
@@ -1751,7 +1757,7 @@ def get_queue_summary(uid: str) -> Dict[str, Any]:
             if bool(r.dry_run)
             and (not _is_uncertain(r))
             and (not _is_already_applied_path(r))
-            and ((r.status or "").strip().lower() in ("applied", "submitted"))
+            and ((r.status or "").strip().lower() in ("applied", "submitted", "dry_run_verified"))
         )
         dry_run_total = sum(1 for r in app_rows if bool(r.dry_run) and not _is_confirmed_live_record(r))
         uncertain = sum(1 for r in app_rows if _is_uncertain(r))

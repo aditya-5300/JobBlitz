@@ -58,7 +58,10 @@ def classify_attempt_state(result: Optional[Dict[str, Any]]) -> str:
     if is_uncertain:
         return ATTEMPT_SUBMITTED_UNCONFIRMED if clicked else ATTEMPT_UNKNOWN
 
-    if res_status in ("applied", "submitted", "applied_successfully", "dry_run_verified"):
+    if res_status == "dry_run_verified" and not clicked:
+        return ATTEMPT_PRE_SUBMISSION
+
+    if res_status in ("applied", "submitted", "applied_successfully"):
         return ATTEMPT_CONFIRMED
 
     if explicit in VALID_ATTEMPT_STATES:
@@ -152,8 +155,20 @@ def classify_outcome(
     if is_already_applied:
         return "applied", "completed", None, attempt_state
 
-    if res_status in ("applied", "submitted", "applied_successfully", "dry_run_verified"):
-        if dry_run or explicit_state == ATTEMPT_CONFIRMED or (explicit_state == "" and attempt_state == ATTEMPT_CONFIRMED):
+    if res_status == "dry_run_verified":
+        if dry_run and not bool(result.get("clicked_apply", False)):
+            return "dry_run_verified", "completed", None, ATTEMPT_PRE_SUBMISSION
+        return (
+            "uncertain",
+            "uncertain",
+            raw_msg or "Dry-run result cannot satisfy live submission or ambiguous click state.",
+            attempt_state,
+        )
+
+    if res_status in ("applied", "submitted", "applied_successfully"):
+        if dry_run:
+            return "dry_run_verified", "completed", None, ATTEMPT_PRE_SUBMISSION
+        if explicit_state == ATTEMPT_CONFIRMED or (explicit_state == "" and attempt_state == ATTEMPT_CONFIRMED):
             return "applied", "completed", None, ATTEMPT_CONFIRMED
         return (
             "uncertain",

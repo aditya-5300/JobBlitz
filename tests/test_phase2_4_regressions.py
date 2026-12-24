@@ -5168,5 +5168,7 @@ class Phase24DiscoveryAndBacklogTests(unittest.TestCase):
         self.assertEqual(budget.report()["stop_reason"], "time_limit")
 
 
+from tests.test_naukri_safety_guards import NaukriSafetyGuardsTests  # noqa: E402,F401
+
 if __name__ == "__main__":
     unittest.main()

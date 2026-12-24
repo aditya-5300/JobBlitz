@@ -665,6 +665,15 @@ async def naukri_auto_apply_api(req: NaukriApplyRequest):
                 },
             )
 
+    pre_health = NaukriJobScraper.check_session_health()
+    if pre_health.get("reason") == "access_denied":
+        return {
+            "status": "stopped",
+            "stop_reason": "auth_required",
+            "path": "auth_required",
+            "message": pre_health.get("message"),
+        }
+
     from src.core.profile_repository import ProfileRepository
     effective_excluded = (
         req.excluded_companies
@@ -1242,6 +1251,23 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
                 continue
 
             if portal == "naukri":
+                pre_health = NaukriJobScraper.check_session_health()
+                if pre_health.get("reason") == "access_denied":
+                    complete_job_lease(
+                        uid,
+                        claim["queue_id"],
+                        worker_id,
+                        "queued",
+                        error_message=pre_health.get("message") or "Naukri denied access.",
+                        requeue_on_shutdown=True,
+                    )
+                    return {
+                        "status": "stopped",
+                        "stop_reason": "auth_required",
+                        "message": pre_health.get("message"),
+                        "retried_count": len(retried_results),
+                        "jobs_retried": retried_results,
+                    }
                 engine = NaukriAutoApplyEngine(headless=True, dry_run=dry_run)
                 apply_coro = engine.apply_to_job(
                     job_url=job_url,
@@ -1329,13 +1355,21 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
                 q_status = "completed"
                 err_msg = None
 
+            proven_no_reach = (
+                res.get("clicked_apply") is False
+                and res.get("naukri_reached") is False
+                and not res.get("apply_click_started")
+                and attempt_state == ATTEMPT_PRE_SUBMISSION
+            )
+            effective_retry_count = prev_count if proven_no_reach else new_count
+
             from src.core.json_store import update_json_atomic
             retry_entry = {
                 **job,
                 "applied_at": datetime.now().isoformat(),
                 "path": res_path,
                 "status": final_status,
-                "retry_count": new_count,
+                "retry_count": effective_retry_count,
                 "error_message": err_msg,
                 "dry_run": dry_run,
                 "proof_screenshot": res.get("proof_screenshot") or job.get("proof_screenshot"),
@@ -1376,7 +1410,12 @@ async def _execute_retry_failed_jobs_impl(dry_run: bool) -> Dict[str, Any]:
                 "status": final_status,
                 "path": res_path,
             })
-            if portal == "naukri" and (res_path == "auth_required" or res.get("error_type") == "access_denied"):
+            if portal == "naukri" and (
+                res_path == "auth_required"
+                or res.get("error_type") in ("access_denied", "session_expired", "challenge", "rate_limited")
+                or "403" in raw_msg.lower()
+                or "denied access" in raw_msg.lower()
+            ):
                 return {"status": "stopped", "stop_reason": "auth_required",
                         "message": "Naukri access could not be verified. Retry stopped.",
                         "retried_count": len(retried_results), "jobs_retried": retried_results}
@@ -1688,6 +1727,17 @@ async def verify_naukri_quota_api(req: Optional[QuotaVerifyRequest] = None):
                 "message": "Explicit operator authorization is required before verifying or clearing Naukri quota-blocked state.",
             },
         )
+
+    pre_health = NaukriJobScraper.check_session_health()
+    if pre_health.get("reason") == "access_denied":
+        return {
+            "status": "access_denied",
+            "quota_status": "UNKNOWN",
+            "quota_blocked": bool(load_portal_quota_state(uid, "naukri").get("blocked")),
+            "reason": "access_denied",
+            "verified": False,
+            "message": pre_health.get("message"),
+        }
 
     if not body.allow_single_live_probe:
         try:

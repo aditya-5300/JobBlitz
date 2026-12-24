@@ -343,6 +343,18 @@ class HourlyApplyCron:
                 effective_dry_run = self.dry_run if self.dry_run is not None else settings.CRON_DRY_RUN
                 effective_portals = self._sanitize_portals(self.active_portals, dry_run=effective_dry_run)
                 self.active_portals = effective_portals
+                if "naukri" in effective_portals:
+                    from src.automation.naukri_scraper import NaukriJobScraper
+                    pre_health = NaukriJobScraper.check_session_health()
+                    if not pre_health.get("healthy") and pre_health.get("reason") == "access_denied":
+                        logger.warning(f"[CRON] Skipping cycle because Naukri access is blocked: {pre_health.get('message')}")
+                        self.last_cycle_status = "access_denied"
+                        self.last_cycle_error = pre_health.get("message")
+                        cycle_end = datetime.now()
+                        next_dt = self._compute_next_run_after_cycle(cycle_start, cycle_end, self.DEFAULT_INTERVAL_SECONDS)
+                        self.next_run = next_dt.isoformat()
+                        sleep_seconds = max(1.0, (next_dt - cycle_end).total_seconds())
+                        continue
                 logger.info(f"[CRON] Running hourly autonomous apply cycle #{self.total_cycles + 1} across {effective_portals} (dry_run={effective_dry_run})...")
                 summary = await self.run_single_cycle(dry_run=effective_dry_run, portals=effective_portals)
 

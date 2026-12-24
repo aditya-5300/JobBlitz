@@ -3115,7 +3115,7 @@
             const isProcessing = !isUncertain && (rawStatus === 'queued' || rawStatus === 'leased' || rawStatus === 'processing');
             const isApplied = !isUncertain && !isFailed && !isQuestionNeeded && !isSkipped && !isProcessing && (rawStatus === 'applied' || rawStatus === 'submitted');
             const isLiveApplied = isApplied && !j.dry_run;
-            const isDryRun = isApplied && Boolean(j.dry_run);
+            const isDryRun = !isUncertain && !isFailed && !isQuestionNeeded && !isSkipped && !isProcessing && (rawStatus === 'dry_run_verified' || (isApplied && Boolean(j.dry_run)));
             return { isUncertain, isFailed, isQuestionNeeded, isSkipped, isProcessing, isApplied, isLiveApplied, isDryRun };
         }
 

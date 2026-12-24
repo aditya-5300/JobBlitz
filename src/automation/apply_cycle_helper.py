@@ -62,9 +62,12 @@ def filter_unapplied_jobs(
                 already_applied += 1
                 continue
 
-            if status in ("applied", "submitted"):
+            if status in ("applied", "submitted", "dry_run_verified"):
                 # Live submissions always block; dry-run records only block another dry-run.
-                if (not entry_dry) or dry_run:
+                if (not entry_dry) and status in ("applied", "submitted"):
+                    already_applied += 1
+                    continue
+                if entry_dry and dry_run:
                     already_applied += 1
                     continue
                 j["retry_count"] = 0
@@ -253,6 +256,14 @@ async def execute_leased_apply_cycle(
                     budget.stop_reason = "shutdown"
                 logger.info(f"[{label} SHUTDOWN] Server shutting down; stopping before claiming job {job.get('job_id')}.")
                 break
+            if portal == "naukri":
+                from src.automation.naukri_scraper import NaukriJobScraper
+                pre_health = NaukriJobScraper.check_session_health()
+                if pre_health.get("reason") == "access_denied":
+                    logger.warning(f"[{label} AUTH-STOP] Stopping batch loop: {pre_health.get('message')}")
+                    if budget:
+                        budget.stop_reason = "auth_required"
+                    break
             if (not dry_run) and (not bypass_quota_guard) and load_portal_quota_state(uid, portal).get("blocked"):
                 if budget:
                     budget.stop_reason = "quota_blocked"
@@ -410,8 +421,28 @@ async def execute_leased_apply_cycle(
                 status, q_status, err_msg, attempt_state = classify_outcome(
                     res, dry_run=dry_run, is_shutdown=is_shutting_down()
                 )
+                proven_no_reach = (
+                    res.get("clicked_apply") is False
+                    and res.get("naukri_reached") is False
+                    and not res.get("apply_click_started")
+                    and attempt_state == ATTEMPT_PRE_SUBMISSION
+                )
+                unclear_reach_or_click = (
+                    status == "failed"
+                    and attempt_state != ATTEMPT_PRE_SUBMISSION
+                    and (res.get("clicked_apply") is None or res.get("naukri_reached") is None)
+                )
+                if unclear_reach_or_click:
+                    status = "uncertain"
+                    q_status = "uncertain"
+                    attempt_state = ATTEMPT_UNKNOWN
+                    err_msg = err_msg or "Unclear whether Apply was clicked or portal was reached; marked uncertain."
+
                 if status == "failed" and str(res.get("status") or "").lower() in ("failed", "error"):
-                    new_retry = prev_retry + 1
+                    if proven_no_reach:
+                        new_retry = prev_retry
+                    else:
+                        new_retry = prev_retry + 1
                 else:
                     new_retry = prev_retry
 
@@ -457,6 +488,16 @@ async def execute_leased_apply_cycle(
                         budget.stop_reason = "integrity_error"
                     if budget.stopped():
                         break
+                if (
+                    res.get("error_type") in ("access_denied", "session_expired", "challenge", "rate_limited")
+                    or res.get("path") == "auth_required"
+                    or "403" in str(res.get("message") or "").lower()
+                    or "denied access" in str(res.get("message") or "").lower()
+                ):
+                    logger.warning(f"[{label} AUTH-STOP] Stopping remaining batch loop after portal access/auth failure.")
+                    if budget:
+                        budget.stop_reason = "auth_required"
+                    break
                 if is_shutting_down():
                     if budget:
                         budget.stop_reason = "shutdown"
